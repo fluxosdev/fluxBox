@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(fluxBox VERSION 0.1.0 LANGUAGES CXX)
+project(fluxBox VERSION 0.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,6 +47,7 @@ qt_add_library(fluxbox-ui STATIC
     src/ui/emulator_thread.cpp src/ui/emulator_thread.h
     src/ui/keymap.cpp src/ui/keymap.h
     src/ui/main_window.cpp src/ui/main_window.h
+    src/ui/portable.h
     src/ui/rom_finder.cpp src/ui/rom_finder.h
     src/ui/screen_widget.cpp src/ui/screen_widget.h
     src/ui/settings_dialog.cpp src/ui/settings_dialog.h
@@ -67,6 +68,21 @@ if(WIN32)
     target_link_libraries(fluxBox PRIVATE winmm)
 endif()
 set_target_properties(fluxBox PROPERTIES AUTORCC ON)
+
+# "cmake --build build --target portable" makes build/fluxbox-v<version>-win64.zip.
+if(WIN32)
+    set(stage ${CMAKE_BINARY_DIR}/portable-stage)
+    add_custom_target(portable
+        COMMAND ${CMAKE_COMMAND} -E rm -rf ${stage}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${stage}/fluxBox/roms
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fluxBox> ${stage}/fluxBox
+        COMMAND Qt6::windeployqt --no-translations --compiler-runtime ${stage}/fluxBox/fluxBox.exe
+        COMMAND ${CMAKE_COMMAND} -E touch ${stage}/fluxBox/portable.txt
+        COMMAND ${CMAKE_COMMAND} -E chdir ${stage}
+            ${CMAKE_COMMAND} -E tar cf ${CMAKE_BINARY_DIR}/fluxbox-v${PROJECT_VERSION}-win64.zip --format=zip fluxBox
+        DEPENDS fluxBox
+        VERBATIM)
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS fluxBox)

@@ -65,6 +65,14 @@ cmake --build build
 ./build/fluxBox.exe
 ```
 
+## Portable copy
+
+On Windows, `cmake --build build --target portable` makes `build/fluxbox-v<version>-win64.zip`. Unpack it anywhere and run
+`fluxBox.exe`; nothing needs to be installed. Put your ROMs in its `roms` folder. Keep configurations and disk images
+inside the folder too, so they move with it.
+
+The `portable.txt` file in that folder is what makes fluxBox keep its settings beside the program.
+
 ## Tests
 
 ```sh

@@ -1,6 +1,7 @@
 #include "rom_finder.h"
 
 #include "config_file.h"
+#include "portable.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -10,6 +11,8 @@
 
 QString userRomFolder()
 {
+    if (isPortable())
+        return QCoreApplication::applicationDirPath() + "/roms";
     return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/roms";
 }
 
@@ -17,7 +20,9 @@ QStringList romSearchFolders(const std::filesystem::path &configured)
 {
     if (!configured.empty())
         return {fromPath(configured)};
-    QStringList folders = {QCoreApplication::applicationDirPath() + "/roms", userRomFolder()};
+    QStringList folders = {QCoreApplication::applicationDirPath() + "/roms"};
+    if (!isPortable())
+        folders << userRomFolder();
     // An existing 86Box ROM set contains everything needed under other names.
 #ifdef Q_OS_WIN
     for (const char *variable : {"ProgramFiles", "LOCALAPPDATA"})

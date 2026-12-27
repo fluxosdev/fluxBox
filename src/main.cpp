@@ -1,9 +1,11 @@
 #include "ui/main_window.h"
+#include "ui/portable.h"
 
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QIcon>
 #include <QProxyStyle>
+#include <QSettings>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -34,6 +36,10 @@ int main(int argc, char **argv)
     QApplication::setApplicationVersion(FLUXBOX_VERSION);
     QApplication::setWindowIcon(QIcon(":/fluxbox.png"));
     QApplication::setStyle(new FluxBoxStyle);
+    if (isPortable()) {
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QApplication::applicationDirPath());
+    }
 #ifdef _WIN32
     timeBeginPeriod(1);  // 2 ms emulation slices need better than 15 ms sleeps
 #endif

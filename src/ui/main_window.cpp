@@ -4,6 +4,7 @@
 #include "core/ascii_keys.h"
 #include "disk_dialogs.h"
 #include "emulator_thread.h"
+#include "portable.h"
 #include "rom_finder.h"
 #include "screen_widget.h"
 #include "settings_dialog.h"
@@ -256,10 +257,11 @@ void MainWindow::setCurrentFile(const QString &file)
     if (!file.isEmpty()) {
         QSettings settings;
         QStringList recent = settings.value("recentConfigs").toStringList();
-        recent.removeAll(file);
-        recent.prepend(file);
+        const QString remembered = toRemembered(file);
+        recent.removeAll(remembered);
+        recent.prepend(remembered);
         settings.setValue("recentConfigs", recent.mid(0, kMaxRecent));
-        settings.setValue("lastConfig", file);
+        settings.setValue("lastConfig", remembered);
         updateRecentMenu();
     }
 }
@@ -268,11 +270,13 @@ void MainWindow::updateRecentMenu()
 {
     recentMenu_->clear();
     const QStringList recent = QSettings().value("recentConfigs").toStringList();
-    for (const QString &file : recent)
+    for (const QString &entry : recent) {
+        const QString file = fromRemembered(entry);
         recentMenu_->addAction(QDir::toNativeSeparators(file), this, [this, file] {
             if (confirmDiscard())
                 openConfig(file);
         });
+    }
     recentMenu_->setEnabled(!recent.isEmpty());
 }
 
@@ -328,7 +332,7 @@ bool MainWindow::openConfig(const QString &file)
 
 void MainWindow::openLastConfig()
 {
-    const QString file = QSettings().value("lastConfig").toString();
+    const QString file = fromRemembered(QSettings().value("lastConfig").toString());
     if (!file.isEmpty() && QFileInfo::exists(file))
         openConfig(file);
 }
