@@ -65,13 +65,20 @@ cmake --build build
 ./build/fluxBox.exe
 ```
 
-## Portable copy
+## Windows packages
 
-On Windows, `cmake --build build --target portable` makes `build/fluxbox-v<version>-win64.zip`. Unpack it anywhere and run
-`fluxBox.exe`; nothing needs to be installed. Put your ROMs in its `roms` folder. Keep configurations and disk images
-inside the folder too, so they move with it.
+```sh
+cmake --build build --target portable    # build/fluxbox-v<version>-portable-win64.zip
+cmake --build build --target installer   # build/fluxbox-v<version>-setup-win64.exe
+```
 
-The `portable.txt` file in that folder is what makes fluxBox keep its settings beside the program.
+Neither needs anything else on the machine that runs it. The installer target requires [NSIS](https://nsis.sourceforge.io);
+run CMake again after installing it.
+
+- **Portable zip:** unpack anywhere. Settings stay in the folder because of the `portable.txt` file there; keep ROMs,
+  configurations and disk images inside it too.
+- **Installer:** installs for the current user without administrator rights. Uninstalling leaves your ROMs, disks and
+  configurations alone.
 
 ## Tests
 

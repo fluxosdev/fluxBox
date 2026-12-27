@@ -69,19 +69,46 @@ if(WIN32)
 endif()
 set_target_properties(fluxBox PROPERTIES AUTORCC ON)
 
-# "cmake --build build --target portable" makes build/fluxbox-v<version>-win64.zip.
+# Windows packages: "cmake --build build --target portable" makes a zip, and
+# "--target installer" makes a setup program (needs NSIS).
 if(WIN32)
-    set(stage ${CMAKE_BINARY_DIR}/portable-stage)
-    add_custom_target(portable
-        COMMAND ${CMAKE_COMMAND} -E rm -rf ${stage}
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${stage}/fluxBox/roms
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fluxBox> ${stage}/fluxBox
-        COMMAND Qt6::windeployqt --no-translations --compiler-runtime ${stage}/fluxBox/fluxBox.exe
-        COMMAND ${CMAKE_COMMAND} -E touch ${stage}/fluxBox/portable.txt
-        COMMAND ${CMAKE_COMMAND} -E chdir ${stage}
-            ${CMAKE_COMMAND} -E tar cf ${CMAKE_BINARY_DIR}/fluxbox-v${PROJECT_VERSION}-win64.zip --format=zip fluxBox
+    set(files ${CMAKE_BINARY_DIR}/package/files)     # the program and its DLLs
+    add_custom_target(package-files
+        COMMAND ${CMAKE_COMMAND} -E rm -rf ${files}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${files}
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fluxBox> ${files}
+        COMMAND Qt6::windeployqt --no-translations --compiler-runtime ${files}/fluxBox.exe
         DEPENDS fluxBox
         VERBATIM)
+
+    set(portable ${CMAKE_BINARY_DIR}/package/portable)
+    add_custom_target(portable
+        COMMAND ${CMAKE_COMMAND} -E rm -rf ${portable}
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${files} ${portable}/fluxBox
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${portable}/fluxBox/roms
+        COMMAND ${CMAKE_COMMAND} -E touch ${portable}/fluxBox/portable.txt
+        COMMAND ${CMAKE_COMMAND} -E chdir ${portable} ${CMAKE_COMMAND} -E tar cf
+            ${CMAKE_BINARY_DIR}/fluxbox-v${PROJECT_VERSION}-portable-win64.zip --format=zip fluxBox
+        VERBATIM)
+    add_dependencies(portable package-files)
+
+    find_program(MAKENSIS makensis HINTS "$ENV{ProgramFiles\(x86\)}/NSIS" "$ENV{ProgramFiles}/NSIS")
+    if(MAKENSIS)
+        set(removal ${CMAKE_BINARY_DIR}/package/uninstall_files.nsh)
+        file(TO_NATIVE_PATH "${files}" files_native)
+        file(TO_NATIVE_PATH "${removal}" removal_native)
+        add_custom_target(installer
+            COMMAND ${CMAKE_COMMAND} -DSTAGE=${files} -DOUTPUT=${removal}
+                -P ${CMAKE_SOURCE_DIR}/installer/uninstall_list.cmake
+            COMMAND ${MAKENSIS} -V2 -DVERSION=${PROJECT_VERSION} -DSTAGE=${files_native} -DFILES=${removal_native}
+                -DICON=${CMAKE_SOURCE_DIR}/resources/fluxbox.ico
+                -DOUTPUT=${CMAKE_BINARY_DIR}/fluxbox-v${PROJECT_VERSION}-setup-win64.exe
+                ${CMAKE_SOURCE_DIR}/installer/fluxbox.nsi
+            VERBATIM)
+        add_dependencies(installer package-files)
+    else()
+        message(STATUS "NSIS not found: no installer target")
+    endif()
 endif()
 
 include(GNUInstallDirs)
