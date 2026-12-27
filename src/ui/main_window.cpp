@@ -41,7 +41,7 @@ bool sameHardware(const fb::MachineConfig &a, const fb::MachineConfig &b)
         return x.type == y.type && x.file == y.file;
     };
     return a.machine == b.machine && a.bios == b.bios && a.customBios == b.customBios && a.ramKb == b.ramKb
-           && a.cpuMhz == b.cpuMhz && a.video == b.video && a.customVideoBios == b.customVideoBios
+           && a.cpuMhz == b.cpuMhz && a.fpu == b.fpu && a.video == b.video && a.customVideoBios == b.customVideoBios
            && a.floppyDrives == b.floppyDrives && a.floppyType(0) == b.floppyType(0)
            && a.floppyType(1) == b.floppyType(1) && a.romDirectory == b.romDirectory
            && samePort(a.serial[0], b.serial[0]) && samePort(a.serial[1], b.serial[1])
@@ -251,6 +251,8 @@ void MainWindow::updateUi()
     QString name = names[int(m.machine)];
     if (m.isAt())
         name = tr("%1, %2 MHz").arg(name).arg(m.clockMhz());
+    if (m.fpu)
+        name += m.isAt() ? QStringLiteral(", 80287") : QStringLiteral(", 8087");
     machineLabel_->setText(tr("%1, %2 KB, %3").arg(name).arg(m.ramKb).arg(adapters[int(m.video)]));
     if (!on || pause_->isChecked())
         speedLabel_->setText(on ? tr("Paused") : tr("Off"));

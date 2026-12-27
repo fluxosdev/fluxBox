@@ -42,6 +42,13 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
     dma_.connect([this](uint32_t a) { return busRead(a); },
                  [this](uint32_t a, uint8_t v) { busWrite(a, v); });
 
+    if (config_.fpu) {
+        // The AT runs its 80287 at two thirds of the processor's clock.
+        fpu_ = at_ ? std::make_unique<Fpu>(Fpu::Model::I80287, 3, 2) : std::make_unique<Fpu>(Fpu::Model::I8087);
+        cpu_.attach(fpu_.get());
+        cpu286_.attach(fpu_.get());
+    }
+
     if (at_) {
         cpuHz_ = config_.clockMhz() * 1000000;
         cpu286_.setWaitStates(1);
@@ -87,10 +94,11 @@ void Machine::setSwitches()
     // An EGA has its own switches; the board's say that no IBM planar video exists.
     const int videoBits = config_.video == VideoType::Mda ? 3 : config_.video == VideoType::Cga ? 2 : 0;
     const int driveBits = std::max(0, config_.floppyDrives - 1);
+    const int fpuBit = config_.fpu ? 0x02 : 0;
     if (config_.machine == MachineType::Pc5150) {
         const int planarKb = std::min(config_.ramKb, 64);
         const int expansion = (config_.ramKb - planarKb) / 32;
-        switches1_ = uint8_t((config_.floppyDrives ? 1 : 0) | (planarKb / 16 - 1) << 2
+        switches1_ = uint8_t((config_.floppyDrives ? 1 : 0) | fpuBit | (planarKb / 16 - 1) << 2
                              | videoBits << 4 | driveBits << 6);
         switches2_ = uint8_t(expansion);
         return;
@@ -100,7 +108,7 @@ void Machine::setSwitches()
     int bank = std::min(config_.ramKb, 256) / 64 - 1;
     if (config_.customBios.empty() && config_.bios != BiosVersion::Xt1982Nov)
         bank = config_.ramKb >= 640 ? 3 : config_.ramKb >= 576 ? 2 : config_.ramKb >= 512 ? 1 : 0;
-    switches1_ = uint8_t(0x01 | bank << 2 | videoBits << 4 | driveBits << 6);
+    switches1_ = uint8_t(0x01 | fpuBit | bank << 2 | videoBits << 4 | driveBits << 6);
 }
 
 // The AT has no DIP switches: its setup program stores the configuration in the
@@ -141,7 +149,7 @@ void Machine::loadCmos()
     cmos_.setByte(0x10, uint8_t(driveCode(0) << 4 | driveCode(1)));
     const int display = config_.video == VideoType::Mda ? 0x30 : config_.video == VideoType::Cga ? 0x20 : 0;
     const int drives = config_.floppyDrives ? 0x01 | (config_.floppyDrives - 1) << 6 : 0;
-    cmos_.setByte(0x14, uint8_t(display | drives));
+    cmos_.setByte(0x14, uint8_t(display | drives | (config_.fpu ? 0x02 : 0)));
 
     const int baseKb = int(baseBytes_ / 1024), extendedKb = config_.ramKb - baseKb;
     cmos_.setByte(0x15, uint8_t(baseKb));
@@ -345,6 +353,10 @@ void Machine::reset()
 {
     cpu_.reset();
     cpu286_.reset();
+    if (fpu_)
+        fpu_->reset();
+    fpuInterrupt_ = fpuLatch_ = nmiEnabled_ = false;
+    cpu286_.holdBusy(false);
     pic_.reset();
     pic2_.reset();
     pit_.reset(at_);
@@ -397,7 +409,10 @@ void Machine::run(int64_t clocks)
     while (clock_ < end) {
         int elapsed;
         if (at_) {
-            cpuPhase_ += int64_t(cpu286_.step() + std::exchange(waitStates_, 0)) * kClockHz;
+            const int cpuClocks = cpu286_.step() + std::exchange(waitStates_, 0);
+            if (fpu_)
+                updateFpu(cpuClocks);
+            cpuPhase_ += int64_t(cpuClocks) * kClockHz;
             elapsed = int(cpuPhase_ / cpuHz_);
             cpuPhase_ -= int64_t(elapsed) * cpuHz_;
             elapsed += dma_.takeStolenClocks();
@@ -409,6 +424,8 @@ void Machine::run(int64_t clocks)
                 continue;
         } else {
             elapsed = cpu_.step() + std::exchange(waitStates_, 0) + dma_.takeStolenClocks();
+            if (fpu_)
+                updateFpu(elapsed);
         }
         clock_ += elapsed;
         tickDevices(elapsed);
@@ -456,6 +473,23 @@ void Machine::tickDevices(int clocks)
     updateIrqs();
 }
 
+// Lets the coprocessor work and passes on its errors: as an NMI on the PC and XT,
+// as IRQ 13 on the AT.
+void Machine::updateFpu(int cpuClocks)
+{
+    fpu_->tick(cpuClocks);
+    const bool interrupt = fpu_->interrupt();
+    if (interrupt && !fpuInterrupt_) {
+        if (at_) {
+            fpuLatch_ = true;
+            cpu286_.holdBusy(true);
+        } else if (nmiEnabled_) {
+            cpu_.raiseNmi();
+        }
+    }
+    fpuInterrupt_ = interrupt;
+}
+
 void Machine::updateIrqs()
 {
     pic_.setLine(3, uart_[1].irq());
@@ -470,6 +504,7 @@ void Machine::updateIrqs()
     pic_.setLine(1, kbc_.irq());
     pic2_.setLine(0, cmos_.irq());
     pic2_.setLine(1, video_->irq());  // IRQ 9 stands in for the PC's IRQ 2
+    pic2_.setLine(5, fpuLatch_);
     pic2_.setLine(6, ata_.irq());
     pic_.setLine(2, pic2_.pending());
 }
@@ -623,7 +658,14 @@ void Machine::writeXtBoard(uint16_t port, uint8_t v)
         case 3: dma_.setPage(0, v & 0x0F); dma_.setPage(1, v & 0x0F); break;
         }
         break;
-    default: break;  // A0h: the NMI mask has nothing to gate without an 8087
+    case 5: {  // A0h: gates the NMI, whose only source here is the 8087
+        const bool enable = v & 0x80;
+        if (enable && !nmiEnabled_ && fpuInterrupt_)
+            cpu_.raiseNmi();
+        nmiEnabled_ = enable;
+        break;
+    }
+    default: break;
     }
 }
 
@@ -678,7 +720,15 @@ void Machine::writeAtBoard(uint16_t port, uint8_t v)
         break;
     case 0xA: case 0xB: pic2_.write(port & 1, v); break;
     case 0xC: case 0xD: dma2_.write(port >> 1 & 0x0F, v); break;
-    default: break;  // F0h-FFh belong to the 80287, which is not fitted
+    case 0xF:  // F8h-FFh are the 80287's own, used by the ESC instructions only
+        if (port <= 0xF1) {  // F0h releases the processor after an error, F1h also resets the 80287
+            fpuLatch_ = false;
+            cpu286_.holdBusy(false);
+        }
+        if (port == 0xF1 && fpu_)
+            fpu_->reset();
+        break;
+    default: break;
     }
 }
 

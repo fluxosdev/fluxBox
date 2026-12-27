@@ -28,6 +28,7 @@ add_library(fluxbox-core STATIC
     src/core/dma8237.cpp
     src/core/ega.cpp
     src/core/fdc765.cpp
+    src/core/fpu8087.cpp
     src/core/hdc_ata.cpp
     src/core/hdc_xebec.cpp
     src/core/kbc8042.cpp

@@ -1,6 +1,7 @@
 #include "cpu286.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <utility>
@@ -27,7 +28,7 @@ void Cpu286::reset()
     s.msw = 0xFFF0;
     s.idt = {0, 0x03FF};
     s.gdt = {0, 0xFFFF};
-    halted_ = shutdown_ = inhibitInterrupts_ = inRep_ = false;
+    halted_ = shutdown_ = inhibitInterrupts_ = inRep_ = waiting_ = false;
 }
 
 void Cpu286::loadRealSegment(int reg, uint16_t selector)
@@ -961,6 +962,11 @@ int Cpu286::step()
         execute(op);
         if (inRep_)
             s.ip = startIp_;
+        if (std::exchange(waiting_, false)) {
+            // Starts over every few clocks, and interrupts are served in between.
+            s.ip = startIp_;
+            return finishTiming();
+        }
     } catch (const Fault &f) {
         inRep_ = false;
         const uint16_t reported = f.vector == 0 ? s.flags : saved_.flags;
@@ -980,6 +986,60 @@ int Cpu286::step()
         deliver({1, false, 0});
     }
     return finishTiming();
+}
+
+bool Cpu286::coprocessorBusy()
+{
+    const int busy = fpu_ ? fpu_->busyClocks() : 0;
+    waiting_ = busy || heldBusy_;
+    if (waiting_)
+        clocks_ += busy ? std::min(busy, 16) : 16;
+    return waiting_;
+}
+
+// ESC: the processor moves the 80287's operands, so they are subject to protection.
+void Cpu286::escape(uint8_t op)
+{
+    decodeModRm();
+    if (s.msw & (EM | TS))
+        fault(7);
+    clocks_ += 3;
+    const bool memory = mod_ != 3;
+    if (!fpu_) {
+        // Nothing asks for the operand.
+        if (memory)
+            check(s.seg[eaSeg_], eaOff_, 2, false, eaSeg_ == SS);
+        if (op == 0xDF && mod_ == 3 && reg_ == 4)
+            s.regs[AX] = 0xFFFF;  // FNSTSW AX reads a floating bus
+        return;
+    }
+
+    const unsigned opcode = unsigned(op & 7) << 8 | unsigned(mod_ << 6 | reg_ << 3 | rm_);
+    if (Fpu::synchronizes(opcode) && coprocessorBusy())
+        return;
+    const Fpu::Operand operand = Fpu::operand(opcode);
+    std::array<uint8_t, Fpu::kMaxOperand> data{};
+    if (memory) {
+        const Segment &g = s.seg[eaSeg_];
+        check(g, eaOff_, 2, operand.write, eaSeg_ == SS);
+        // Only the first word is checked in time to stop the instruction.
+        const unsigned last = eaOff_ + unsigned(std::max(operand.size, 2)) - 1;
+        const bool expandDown = (g.access & 0x1C) == 0x14;
+        if (last > (expandDown ? 0xFFFFu : g.limit))
+            fault(9);
+    }
+    const uint32_t base = s.seg[eaSeg_].base + eaOff_;
+    for (int i = 0; !operand.write && i < operand.size; i += 2) {
+        const uint16_t v = busRead16(base + uint32_t(i));
+        data[size_t(i)] = uint8_t(v);
+        data[size_t(i) + 1] = uint8_t(v >> 8);
+    }
+    const Fpu::Pointers at{s.seg[CS].selector, startIp_, s.seg[eaSeg_].selector, eaOff_};
+    if (fpu_->execute(opcode, data.data(), at) && operand.write)
+        for (int i = 0; i < operand.size; i += 2)
+            busWrite16(base + uint32_t(i), uint16_t(data[size_t(i)] | data[size_t(i) + 1] << 8));
+    if (opcode == 0x7E0)
+        s.regs[AX] = fpu_->statusWord();  // FNSTSW AX
 }
 
 void Cpu286::aluOp(uint8_t op)
@@ -1627,6 +1687,7 @@ void Cpu286::execute(uint8_t op)
         if ((s.msw & (MP | TS)) == (MP | TS))
             fault(7);
         clocks_ += 3;
+        coprocessorBusy();
         break;
     case 0x9C: clocks_ += 3; push(s.flags); break;
     case 0x9D: clocks_ += 5; popFlags(pop()); break;
@@ -1739,15 +1800,7 @@ void Cpu286::execute(uint8_t op)
         setReg8(0, read8(dataSeg(), uint16_t(s.regs[BX] + reg8(0))));
         break;
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
-        // No 80287 is fitted, so nothing asks for the operand.
-        decodeModRm();
-        if (s.msw & (EM | TS))
-            fault(7);
-        if (mod_ != 3)
-            check(s.seg[eaSeg_], eaOff_, 2, false, eaSeg_ == SS);
-        clocks_ += 3;
-        if (op == 0xDF && mod_ == 3 && reg_ == 4)
-            s.regs[AX] = 0xFFFF;  // FNSTSW AX reads a floating bus
+        escape(op);
         break;
 
     case 0xE0: case 0xE1: case 0xE2: {  // LOOPNZ, LOOPZ, LOOP

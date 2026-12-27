@@ -7,6 +7,7 @@
 #include "cpu8088.h"
 #include "dma8237.h"
 #include "fdc765.h"
+#include "fpu8087.h"
 #include "hdc_ata.h"
 #include "hdc_xebec.h"
 #include "kbc8042.h"
@@ -87,6 +88,7 @@ private:
     void wait(int busClocks);
     void tickDevices(int clocks);
     void updateIrqs();
+    void updateFpu(int cpuClocks);
     uint8_t readPortA() const;
     uint8_t readPortC() const;
     void writePortB(uint8_t v);
@@ -105,6 +107,7 @@ private:
 
     Cpu8088 cpu_;
     Cpu286 cpu286_;
+    std::unique_ptr<Fpu> fpu_;    // null: an empty socket
     Pic8259 pic_, pic2_;
     Pit8253 pit_;
     Dma8237 dma_, dma2_;
@@ -120,6 +123,9 @@ private:
     std::unique_ptr<VideoCard> video_;
     std::vector<std::string> diskErrors_;
 
+    bool fpuInterrupt_ = false;   // the coprocessor's error output, to find its edges
+    bool fpuLatch_ = false;       // the AT keeps the processor waiting and IRQ 13 active
+    bool nmiEnabled_ = false;     // port A0h of the PC and XT
     uint8_t portB_ = 0;
     uint8_t ppiControl_ = 0x9B;
     uint8_t switches1_ = 0, switches2_ = 0;

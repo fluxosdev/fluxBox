@@ -83,6 +83,7 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
         {"bios", fb::biosInfo(m.bios).key},
         {"customBios", storedPath(m.customBios, base)},
         {"cpuMhz", m.cpuMhz},
+        {"mathCoprocessor", m.fpu},
         {"ramKb", m.ramKb},
         {"video", kVideo[int(m.video)]},
         {"customVideoBios", storedPath(m.customVideoBios, base)},
@@ -161,6 +162,7 @@ bool loadConfig(const QString &file, EmulatorConfig &out, QString &error)
     m.customBios = resolvedPath(root["customBios"], base);
     m.customVideoBios = resolvedPath(root["customVideoBios"], base);
     m.cpuMhz = root["cpuMhz"].toInt();
+    m.fpu = root["mathCoprocessor"].toBool();
     m.ramKb = root["ramKb"].toInt(m.ramKb);
     m.floppyDrives = root["floppyDrives"].toInt(m.floppyDrives);
     m.romDirectory = resolvedPath(root["romDirectory"], base);

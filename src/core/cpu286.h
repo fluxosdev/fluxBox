@@ -44,6 +44,10 @@ public:
     int step();
 
     void setWaitStates(int perMemoryCycle) { waitStates_ = perMemoryCycle; }
+    void attach(Fpu *fpu) { fpu_ = fpu; }  // an 80287
+    // Holds the BUSY pin active besides the coprocessor itself, as the AT's board
+    // does after an error.
+    void holdBusy(bool on) { heldBusy_ = on; }
 
     bool halted() const { return halted_; }
     bool midRep() const { return inRep_; }
@@ -175,14 +179,19 @@ private:
     void stringOp(uint8_t op);
     void divide(uint16_t divisor, bool wide, bool isSigned);
     void enter();
+    void escape(uint8_t op);
+    bool coprocessorBusy();
     int finishTiming();
 
     CpuBus &bus_;
+    Fpu *fpu_ = nullptr;
+    bool heldBusy_ = false;
     int waitStates_ = 0;
 
     bool halted_ = false, shutdown_ = false;
     bool inhibitInterrupts_ = false;  // one-instruction shadow after MOV SS / POP SS / STI
     bool inRep_ = false;              // between iterations of a REP string op
+    bool waiting_ = false;            // the instruction found the 80287 busy
 
     // Per-instruction state.
     State saved_{};                   // to undo a faulting instruction

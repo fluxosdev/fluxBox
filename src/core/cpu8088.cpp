@@ -1,6 +1,7 @@
 #include "cpu8088.h"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <utility>
 
@@ -23,7 +24,7 @@ void Cpu8088::reset()
     sregs[CS] = 0xFFFF;
     ip = 0;
     flags_ = AlwaysSet;
-    halted_ = nmi_ = inhibitInterrupts_ = intrSampledEarly_ = inRep_ = false;
+    halted_ = nmi_ = inhibitInterrupts_ = intrSampledEarly_ = inRep_ = waiting_ = false;
     queue_ = 0;
 }
 
@@ -385,6 +386,7 @@ int Cpu8088::step()
     uint8_t op;
     for (;;) {
         const uint16_t at = ip;
+        opcodeIp_ = at;
         op = fetch8();
         bool prefix = true;
         switch (op) {
@@ -407,6 +409,11 @@ int Cpu8088::step()
 
     execute(op);
 
+    if (std::exchange(waiting_, false)) {
+        // Sampled again every few clocks, and interrupts are served in between.
+        ip = startIp;
+        return finishTiming();
+    }
     if (inRep_) {
         // Silicon quirk: an interrupted REP resumes at the *last* prefix only.
         repResumeIp_ = lastPrefixIp;
@@ -418,6 +425,49 @@ int Cpu8088::step()
         interrupt(1);
     }
     return finishTiming();
+}
+
+// ESC: the processor works out the operand's address and reads the first word,
+// which tells the 8087 where to find or put the rest.
+void Cpu8088::escape(uint8_t op)
+{
+    decodeModRm();
+    clocks_ += mod_ == 3 ? 2 : 8;
+    if (!fpu_) {
+        if (mod_ != 3) read16(eaSeg_, eaOff_);
+        return;
+    }
+    const unsigned opcode = unsigned(op & 7) << 8 | unsigned(mod_ << 6 | reg_ << 3 | rm_);
+    if (Fpu::synchronizes(opcode) && fpu_->busyClocks()) {
+        // Assemblers put a WAIT before each instruction because the 8087 cannot
+        // take two at once. Code without one is held up here instead of failing.
+        clocks_ = std::min(fpu_->busyClocks(), 16);
+        waiting_ = true;
+        return;
+    }
+    const Fpu::Operand operand = Fpu::operand(opcode);
+    const Fpu::Pointers at{sregs[CS], opcodeIp_, eaSeg_, eaOff_};
+    std::array<uint8_t, Fpu::kMaxOperand> data{};
+    // The 8087 counts up a 20-bit address, so operands do not wrap within the segment.
+    const uint32_t first = linear(eaSeg_, eaOff_);
+    if (mod_ != 3) {
+        if (operand.write || !operand.size)
+            read16(eaSeg_, eaOff_);
+        else
+            clocks_ += 4 * operand.size / 2;  // the 8-bit bus again
+    }
+    for (int i = 0; !operand.write && i < operand.size; ++i) {
+        ++busBytes_;
+        data[size_t(i)] = bus_.memRead((first + uint32_t(i)) & 0xFFFFF);
+    }
+    const bool store = fpu_->execute(opcode, data.data(), at);
+    if (!operand.write || !store)
+        return;
+    clocks_ += 4 * operand.size / 2;
+    for (int i = 0; i < operand.size; ++i) {
+        ++busBytes_;
+        bus_.memWrite((first + uint32_t(i)) & 0xFFFFF, data[size_t(i)]);
+    }
 }
 
 void Cpu8088::aluOp(uint8_t op)
@@ -858,7 +908,13 @@ void Cpu8088::execute(uint8_t op)
         jumpFar(seg, off);
         break;
     }
-    case 0x9B: clocks_ += 3; break;  // WAIT: no 8087 fitted, TEST is never held
+    case 0x9B:  // WAIT until the 8087 is done; without one the TEST pin is always active
+        clocks_ += 3;
+        if (fpu_ && (fpu_->busyClocks() || fpu_->interrupt())) {
+            clocks_ += std::min(fpu_->busyClocks(), 16);
+            waiting_ = true;
+        }
+        break;
     case 0x9C: clocks_ += 10; push(flags_); break;
     case 0x9D: clocks_ += 8; setFlags(pop()); break;
     case 0x9E: clocks_ += 4; flags_ = uint16_t((flags_ & 0xFF2A) | (reg8(4) & 0xD5)); break;
@@ -967,9 +1023,7 @@ void Cpu8088::execute(uint8_t op)
         setReg8(0, read8(dataSeg(), uint16_t(regs[BX] + reg8(0))));
         break;
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
-        decodeModRm();  // ESC: the CPU still performs the operand read
-        clocks_ += mod_ == 3 ? 2 : 8;
-        if (mod_ != 3) read16(eaSeg_, eaOff_);
+        escape(op);
         break;
 
     case 0xE0: case 0xE1: case 0xE2: {  // LOOPNZ, LOOPZ, LOOP

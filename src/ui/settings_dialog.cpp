@@ -71,6 +71,7 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
     fillBiosList(m.bios);
     fillRamList(m.ramKb);
     fillCpuList(m.cpuMhz);
+    fpu_->setChecked(m.fpu);
     selectData(video_, int(m.video));
     selectData(phosphor_, c.phosphor);
     if (speed_->findData(c.speedPercent) < 0)
@@ -175,6 +176,8 @@ QWidget *SettingsDialog::createSystemPage()
 
     cpu_ = new QComboBox;
     form->addRow(tr("Processor:"), cpu_);
+    fpu_ = new QCheckBox;
+    form->addRow(tr("Coprocessor:"), fpu_);
     ram_ = new QComboBox;
     form->addRow(tr("Memory:"), ram_);
 
@@ -385,6 +388,7 @@ EmulatorConfig SettingsDialog::config() const
     m.customBios = pathOf(customBios_);
     m.customVideoBios = pathOf(customVideoBios_);
     m.cpuMhz = cpu_->currentData().toInt();
+    m.fpu = fpu_->isChecked();
     m.ramKb = ram_->currentData().toInt();
     m.video = fb::VideoType(video_->currentData().toInt());
     m.floppyDrives = floppyCount_->currentData().toInt();
@@ -414,6 +418,7 @@ void SettingsDialog::refresh(bool rescanRoms)
 {
     const fb::MachineConfig m = config().machine;
     phosphor_->setEnabled(m.video == fb::VideoType::Mda);
+    fpu_->setText(m.isAt() ? tr("Intel 80287 math coprocessor") : tr("Intel 8087 math coprocessor"));
     bios_->setEnabled(m.customBios.empty());
     customVideoBios_->parentWidget()->setEnabled(m.video == fb::VideoType::Ega);
     for (size_t i = 0; i < floppies_.size(); ++i) {

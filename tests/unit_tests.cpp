@@ -1,5 +1,9 @@
 // Tests that need no ROM images: chips, disk images and configuration files.
+#include "fpu_vectors.h"
+
 #include "core/cmos_rtc.h"
+#include "core/cpu286.h"
+#include "core/cpu8088.h"
 #include "core/disk_image.h"
 #include "core/ega.h"
 #include "core/hdc_ata.h"
@@ -19,6 +23,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <vector>
 
 namespace {
 
@@ -110,6 +117,203 @@ void testPit()
     pit.tick();
     CHECK((pit.read(0) & 0x3F) == 0x34);
     CHECK((pit.read(0) | pit.read(0) << 8) == 0x1234);
+}
+
+fb::Fpu::Reg fpuRun(fb::Fpu &fpu, std::initializer_list<unsigned> opcodes)
+{
+    for (unsigned op : opcodes)
+        fpu.execute(op, nullptr, {});
+    return fpu.st(0);
+}
+
+template <class T> T fpuStore(fb::Fpu &fpu, unsigned opcode)
+{
+    std::array<uint8_t, fb::Fpu::kMaxOperand> data{};
+    CHECK(fb::Fpu::operand(opcode).size == int(sizeof(T)) && fb::Fpu::operand(opcode).write);
+    CHECK(fpu.execute(opcode, data.data(), {}));
+    T v;
+    std::memcpy(&v, data.data(), sizeof v);
+    return v;
+}
+
+template <class T> void fpuLoad(fb::Fpu &fpu, unsigned opcode, T v)
+{
+    std::array<uint8_t, fb::Fpu::kMaxOperand> data{};
+    std::memcpy(data.data(), &v, sizeof v);
+    fpu.execute(opcode, data.data(), {});
+}
+
+void fpuPush(fb::Fpu &fpu, const fb::Fpu::Reg &r)
+{
+    std::array<uint8_t, fb::Fpu::kMaxOperand> data{};
+    for (size_t i = 0; i < 8; ++i)
+        data[i] = uint8_t(r.sig >> i * 8);
+    data[8] = uint8_t(r.se);
+    data[9] = uint8_t(r.se >> 8);
+    fpu.execute(0x328, data.data(), {});
+}
+
+void testFpu()
+{
+    using fb::Fpu;
+    for (const FpuVector &v : kFpuVectors) {
+        Fpu fpu(Fpu::Model::I80287);
+        fpuLoad(fpu, 0x128, v.controlWord);
+        fpuPush(fpu, v.st1);
+        fpuPush(fpu, v.st0);
+        const Fpu::Reg r = fpuRun(fpu, {v.opcode});
+        CHECK(r.sig == v.result.sig && r.se == v.result.se && (fpu.statusWord() & 0x3F) == v.exceptions);
+    }
+
+    // What detection code looks at, and the 8087's interrupt enable mask.
+    Fpu old(Fpu::Model::I8087), fpu(Fpu::Model::I80287);
+    CHECK(old.controlWord() == 0x03FF && fpu.controlWord() == 0x037F);
+    CHECK(old.statusWord() == 0 && old.tagWord() == 0xFFFF);
+    fpuRun(old, {0x3E0});
+    fpuRun(fpu, {0x3E1});
+    CHECK(old.controlWord() == 0x037F && fpu.controlWord() == 0x037F);
+
+    // Infinity has no sign until a program asks for it, unlike on a 387.
+    fpuRun(fpu, {0x1E8, 0x1EE, 0x6F9, 0x1C0, 0x1E0, 0x6D9});
+    CHECK((fpu.statusWord() & 0x4500) == 0x4000);
+
+    // Transcendental functions, correctly rounded.
+    auto is = [](const Fpu::Reg &r, uint16_t se, uint64_t sig) { return r.se == se && r.sig == sig; };
+    CHECK(is(fpuRun(fpu, {0x3E3, 0x1E8, 0x1E8, 0x1F3}), 0x3FFE, 0xC90FDAA22168C235));         // atan 1 = pi/4
+    fpuRun(fpu, {0x3E3, 0x1E8});
+    fpuLoad(fpu, 0x700, int16_t(10));
+    CHECK(is(fpuRun(fpu, {0x1F1}), 0x4000, 0xD49A784BCD1B8AFE));                              // log2 10
+    fpuRun(fpu, {0x3E3, 0x1E8, 0x1E0, 0x1E8, 0x1FD});                                       // 1 * 2^-1
+    CHECK(is(fpuRun(fpu, {0x1F0}), 0x3FFD, 0xD413CCCFE7799211));                              // sqrt 2 - 1
+    fpuRun(fpu, {0x3E3, 0x1ED, 0x1F2});                                                     // tan(ln 2)
+    CHECK(is(fpu.st(0), 0x3FFF, 0x8000000000000000) && is(fpu.st(1), 0x3FFE, 0xD4A4E16D21FF043C));
+
+    // Conversions.
+    fpuRun(fpu, {0x3E3});
+    fpuLoad(fpu, 0x700, int16_t(-1234));
+    CHECK(fpuStore<float>(fpu, 0x110) == -1234.0f && fpuStore<double>(fpu, 0x510) == -1234.0);
+    CHECK(fpuStore<int64_t>(fpu, 0x738) == -1234);
+    fpuLoad(fpu, 0x500, 2.5);
+    CHECK(fpuStore<int32_t>(fpu, 0x310) == 2);                // to even
+    const auto bcd = fpuStore<std::array<uint8_t, 10>>(fpu, 0x730);
+    CHECK(bcd[0] == 3 && bcd[1] == 0 && bcd[9] == 0);         // always half up
+    fpuLoad(fpu, 0x500, 40000.0);
+    CHECK(fpuStore<int16_t>(fpu, 0x718) == -32768 && (fpu.statusWord() & Fpu::I));
+
+    // Stack faults, and FPREM with the quotient's low bits.
+    fpuRun(fpu, {0x3E3, 0x0C1});
+    CHECK(is(fpu.st(0), 0xFFFF, 0xC000000000000000) && (fpu.statusWord() & 0x3F) == Fpu::I);
+    fpuRun(fpu, {0x3E3});
+    fpuLoad(fpu, 0x700, int16_t(5));
+    fpuLoad(fpu, 0x700, int16_t(33));
+    fpuRun(fpu, {0x1F8});
+    CHECK(fpuStore<int16_t>(fpu, 0x710) == 3 && (fpu.statusWord() & 0x4700) == 0x4100);  // 6 rest 3
+
+    // An unmasked exception leaves the operands alone and asks for an interrupt.
+    fpuRun(fpu, {0x3E3});
+    fpuLoad(fpu, 0x128, uint16_t(0x037B));
+    fpuRun(fpu, {0x1E8, 0x1EE});
+    CHECK(!fpu.interrupt());
+    fpuRun(fpu, {0x6F9});
+    CHECK(fpu.interrupt() && fpu.tagWord() == 0x1FFF);
+    CHECK((fpu.statusWord() & 0x8084) == 0x8084);
+    fpuRun(fpu, {0x3E2});
+    CHECK(!fpu.interrupt());
+
+    // The whole state survives FSAVE and FRSTOR.
+    fpuRun(fpu, {0x3E3, 0x1EB, 0x1EC});
+    std::array<uint8_t, Fpu::kMaxOperand> state{};
+    fpu.execute(0x530, state.data(), {});
+    CHECK(fpu.tagWord() == 0xFFFF);
+    fpu.execute(0x520, state.data(), {});
+    CHECK(is(fpu.st(0), 0x3FFD, 0x9A209A84FBCFF799) && is(fpu.st(1), 0x4000, 0xC90FDAA22168C235));
+}
+
+// One megabyte of memory and nothing else.
+struct RamBus : fb::CpuBus {
+    std::vector<uint8_t> ram = std::vector<uint8_t>(0x100000);
+    uint8_t memRead(uint32_t a) override { return ram[a & 0xFFFFF]; }
+    void memWrite(uint32_t a, uint8_t v) override { ram[a & 0xFFFFF] = v; }
+    uint8_t ioRead(uint16_t) override { return 0xFF; }
+    void ioWrite(uint16_t, uint8_t) override {}
+    bool interruptPending() override { return false; }
+    uint8_t interruptAcknowledge() override { return 0; }
+    int word(uint32_t a) const { return ram[a] | ram[a + 1] << 8; }
+    void load(uint32_t a, std::initializer_list<uint8_t> code) { std::copy(code.begin(), code.end(), ram.begin() + a); }
+};
+
+void testCoprocessorBus()
+{
+    using fb::Fpu;
+    {
+        RamBus bus;
+        fb::Cpu8088 cpu(bus);
+        Fpu fpu(Fpu::Model::I8087);
+        cpu.attach(&fpu);
+        cpu.sregs[fb::Cpu8088::CS] = cpu.sregs[fb::Cpu8088::SS] = 0;
+        cpu.regs[fb::Cpu8088::SP] = 0x1000;
+        cpu.ip = 0x100;
+        bus.load(8, {0x00, 0x02, 0, 0});  // NMI handler at 0:0200
+        // WAIT FLDPI, WAIT FISTP [0400], WAIT, HLT
+        bus.load(0x100, {0x9B, 0xD9, 0xEB, 0x9B, 0xDF, 0x1E, 0x00, 0x04, 0x9B, 0xF4});
+        int clocks = 0;
+        auto step = [&] { const int n = cpu.step(); fpu.tick(n); clocks += n; };
+        for (int i = 0; i < 100 && !cpu.halted(); ++i)
+            step();
+        CHECK(cpu.halted() && bus.word(0x400) == 3 && clocks > 110 && clocks < 200);
+
+        // With an error pending WAIT holds the processor until the NMI handler clears it.
+        // FLDCW [0402], FLD1, FLDZ, FDIVP, WAIT, HLT
+        bus.load(0x402, {0x7B, 0x03});
+        bus.load(0x100, {0xD9, 0x2E, 0x02, 0x04, 0xD9, 0xE8, 0xD9, 0xEE, 0xDE, 0xF9, 0x9B, 0xF4});
+        bus.load(0x200, {0xD9, 0x36, 0x10, 0x04, 0xDB, 0xE2, 0xCF});  // FNSTENV [0410], FNCLEX, IRET
+        cpu.reset();
+        cpu.sregs[fb::Cpu8088::CS] = 0;
+        cpu.regs[fb::Cpu8088::SP] = 0x1000;
+        cpu.ip = 0x100;
+        for (int i = 0; i < 100; ++i)
+            step();
+        CHECK(!cpu.halted() && cpu.ip == 0x10A && fpu.interrupt());
+        cpu.raiseNmi();
+        for (int i = 0; i < 10; ++i)
+            step();
+        CHECK(cpu.halted() && !fpu.interrupt());
+        CHECK(bus.word(0x416) == 0x0108 && bus.word(0x418) == 0x06F9);  // the FDIVP and its opcode
+    }
+
+    RamBus bus;
+    fb::Cpu286 cpu(bus);
+    Fpu fpu(Fpu::Model::I80287, 3, 2);
+    cpu.attach(&fpu);
+    for (int seg = fb::Cpu286::ES; seg <= fb::Cpu286::DS; ++seg)
+        cpu.loadRealSegment(seg, 0);
+    auto run = [&](std::initializer_list<uint8_t> code, int steps) {
+        bus.load(0x100, code);
+        cpu.s.ip = 0x100;
+        cpu.s.regs[fb::Cpu286::SP] = 0x1000;
+        for (int i = 0; i < steps; ++i)
+            fpu.tick(cpu.step());
+        return int(cpu.s.ip);
+    };
+    bus.load(7 * 4, {0x00, 0x07, 0, 0});
+    bus.load(9 * 4, {0x00, 0x09, 0, 0});
+    CHECK(run({0xDB, 0xE3, 0xD9, 0xEE, 0xD9, 0xE4, 0x9B, 0xDF, 0xE0}, 30) >= 0x109);
+    CHECK((cpu.s.regs[fb::Cpu286::AX] & 0xC5FF) == 0x4000);     // FNSTSW AX after FTST of zero
+    CHECK(run({0xDD, 0x06, 0xFC, 0xFF}, 1) == 0x900);           // an operand past the segment's end
+    CHECK(bus.word(0xFFA) == 0x100);                            // reported at the instruction
+    cpu.holdBusy(true);
+    CHECK(run({0xDD, 0x3E, 0x00, 0x04, 0xD9, 0xE8}, 9) == 0x104);  // FNSTSW passes, FLD1 waits
+    cpu.holdBusy(false);
+    cpu.s.msw |= fb::Cpu286::EM;
+    CHECK(run({0xD9, 0xE8}, 1) == 0x700);                       // software emulation
+    cpu.s.msw &= uint16_t(~fb::Cpu286::EM);
+
+    // FSETPM makes the 80287 report selectors and offsets instead of addresses.
+    cpu.loadRealSegment(fb::Cpu286::DS, 0x1230);
+    bus.load(0x12304, {0, 0, 0x80, 0x3F});
+    run({0xDB, 0xE4, 0xD9, 0x06, 0x04, 0x00, 0x9B, 0xD9, 0x36, 0x00, 0x04}, 20);
+    CHECK(bus.word(0x12706) == 0x102 && bus.word(0x12708) == 0);
+    CHECK(bus.word(0x1270A) == 4 && bus.word(0x1270C) == 0x1230);
 }
 
 void testClock()
@@ -427,7 +631,7 @@ void testConfigFiles(const QDir &dir)
     EmulatorConfig b;
     CHECK(loadConfig(file, b, error));
     CHECK(b.machine.machine == a.machine.machine && b.machine.bios == a.machine.bios);
-    CHECK(b.machine.ramKb == 384 && b.machine.video == fb::VideoType::Mda);
+    CHECK(b.machine.ramKb == 384 && !b.machine.fpu && b.machine.video == fb::VideoType::Mda);
     CHECK(b.machine.floppyDrives == 2);
     CHECK(fromPath(b.machine.floppies[0].image) == fromPath(a.machine.floppies[0].image));
     CHECK(b.machine.floppies[0].writeProtect && !b.machine.floppies[1].writeProtect);
@@ -441,6 +645,7 @@ void testConfigFiles(const QDir &dir)
     at.machine.machine = fb::MachineType::At5170;
     at.machine.bios = fb::BiosVersion::AtlasAt;
     at.machine.cpuMhz = 6;
+    at.machine.fpu = true;
     at.machine.ramKb = 2048;
     at.machine.video = fb::VideoType::Ega;
     at.machine.customVideoBios = toPath(dir.filePath("ega.bin"));
@@ -451,7 +656,7 @@ void testConfigFiles(const QDir &dir)
     const QString atFile = dir.filePath("at.fluxbox");
     CHECK(saveConfig(atFile, at, error) && loadConfig(atFile, b, error));
     CHECK(b.machine.machine == at.machine.machine && b.machine.bios == at.machine.bios);
-    CHECK(b.machine.cpuMhz == 6 && b.machine.ramKb == 2048 && b.machine.video == fb::VideoType::Ega);
+    CHECK(b.machine.cpuMhz == 6 && b.machine.fpu && b.machine.ramKb == 2048 && b.machine.video == fb::VideoType::Ega);
     CHECK(fromPath(b.machine.customVideoBios) == dir.filePath("ega.bin"));
     CHECK(b.machine.floppies[0].type == fb::FloppyType::M1_44 && b.machine.floppies[1].type == fb::FloppyType::M1_2);
     CHECK(b.machine.hardDisks[0].sectors == 63);
@@ -534,6 +739,8 @@ int main()
     testPic();
     testPit();
     testClock();
+    testFpu();
+    testCoprocessorBus();
     testKeyboardController();
     testSerial();
     testAtDisk(dir);

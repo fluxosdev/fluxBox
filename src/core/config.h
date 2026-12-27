@@ -55,6 +55,7 @@ struct MachineConfig {
     BiosVersion bios = BiosVersion::Xt1982Nov;
     std::filesystem::path customBios;  // overrides `bios` when set
     int cpuMhz = 0;                    // 0 = what the machine and BIOS were made for
+    bool fpu = false;                  // a math coprocessor: 8087, or 80287 on AT-class machines
     int ramKb = 256;
     VideoType video = VideoType::Cga;
     std::filesystem::path customVideoBios;  // overrides IBM's EGA ROM when set

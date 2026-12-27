@@ -22,16 +22,26 @@ endif()
 add_executable(fluxbox-headless headless.cpp)
 target_link_libraries(fluxbox-headless PRIVATE fluxbox-core)
 
+# With --fpu among a machine's options, its BIOS has to find the coprocessor.
+function(expected_fpu out)
+    if("--fpu" IN_LIST ARGN)
+        set(${out} expect-fpu=1 PARENT_SCOPE)
+    else()
+        set(${out} expect-fpu=0 PARENT_SCOPE)
+    endif()
+endfunction()
+
 # Atlas 286 is in the repository, too. Its power-on test exercises protected mode,
 # the A20 gate, the timers, the clock and the diskette controller.
 function(add_atlas_test name)
+    expected_fpu(fpu ${ARGN})
     add_test(NAME atlas-${name} COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/atlas286 ${ARGN}
         "until=CMOS settings valid@30" "until=16 cycles verified@30" "until=step test passed@30"
-        "until=No bootable disk@30")
+        "until=No bootable disk@30" ${fpu})
     set_tests_properties(atlas-${name} PROPERTIES TIMEOUT 120)
 endfunction()
 add_atlas_test(286-cga --286 --cga)
-add_atlas_test(286-fast --286 --mhz 25 --ram 4096 --mda --drives 2)
+add_atlas_test(286-fast --286 --fpu --mhz 25 --ram 4096 --mda --drives 2)
 add_atlas_test(at-256k --at --bios atlas-at --ram 256 --mda --mouse 1)
 add_atlas_test(at-2048k --at --bios atlas-at --ram 2048 --cga)
 
@@ -59,8 +69,9 @@ if(FLUXBOX_ROM_DIR)
     # Each test cold-boots into Cassette BASIC through the real power-on self
     # test, then runs a program and warm-boots.
     function(add_boot_test name ram)
+        expected_fpu(fpu ${ARGN})
         add_test(NAME boot-${name} COMMAND fluxbox-headless --roms ${FLUXBOX_ROM_DIR} ${ARGN} --ram ${ram}
-            until=Ok@200 expect-ram=${ram}
+            until=Ok@200 expect-ram=${ram} ${fpu}
             "type=PRINT 355/113\\n" until=3.141593@5
             ctrl-alt-del wait=2 until=Ok@60)
         set_tests_properties(boot-${name} PROPERTIES TIMEOUT 120)
@@ -83,6 +94,11 @@ if(FLUXBOX_ROM_DIR)
     add_boot_test(xt-1986-05-09 512 --xt --bios xt-1986-05-09 --mda)
     add_boot_test(xt-1982-11-08-ega 256 --xt --ega --mouse 1)
     add_boot_test(pc-1982-10-27-ega 256 --pc --bios pc-1982-10-27 --ega --drives 0)
+    add_boot_test(pc-1981-04-24-8087 64 --pc --bios pc-1981-04-24 --fpu --mda --drives 0)
+    add_boot_test(xt-1982-11-08-8087 256 --xt --fpu --cga)
+    add_boot_test(xt-1986-05-09-8087 640 --xt --bios xt-1986-05-09 --fpu --cga)
+    add_boot_test(at-1984-01-10-80287 512 --at --bios at-1984-01-10 --fpu --cga)
+    add_boot_test(at-1985-11-15-80287 640 --at --fpu --mda)
     add_boot_test(at-1984-01-10-cga 256 --at --bios at-1984-01-10 --cga)
     add_boot_test(at-1984-01-10-ega 512 --at --bios at-1984-01-10 --ega --drives 2)
     add_boot_test(at-1985-06-10-mda 640 --at --bios at-1985-06-10 --mda)

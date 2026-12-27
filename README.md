@@ -10,6 +10,7 @@ machines. No BIOS call is intercepted or replaced.
 | Part | PC, PC/XT and XT clone | PC/AT and generic 286 |
 | --- | --- | --- |
 | CPU | Intel 8088 at 4.77 MHz, with undocumented opcodes and a prefetch queue timing model | Intel 80286 with real and protected mode, 6 or 8 MHz on the AT, 6 to 25 MHz on the generic 286 |
+| Math coprocessor | Optional Intel 8087, with its interrupt wired to the NMI | Optional Intel 80287 at two thirds of the processor's clock, with IRQ 13 |
 | System board | 8259 interrupt controller, 8253 timer, 8237 DMA, 8255 ports, DIP switches, PC speaker | Two 8259s, 8254 timer, two 8237s, 8042 keyboard controller, MC146818 clock and CMOS memory, PC speaker |
 | Floppy | NEC 765 adapter, up to two drives, 160K to 720K `.img` files | The same with 360K, 1.2M, 720K and 1.44M drives |
 | Hard disk | IBM (Xebec) Fixed Disk Adapter, up to two `.img` disks of up to 136 MB | AT fixed disk controller with IDE commands, up to two `.img` disks of up to 528 MB |
@@ -22,8 +23,8 @@ Every machine can have:
 | Display | MDA or CGA, both driven by a 6845 stepped one character at a time, or EGA with 256 KB on an Enhanced Color Display |
 | Serial ports | COM1 and COM2 (8250), with a Microsoft serial mouse, a file that records the output, or nothing connected |
 
-Not emulated: the 8087 and 80287, joysticks, cassette storage, CGA snow and CGA composite colour. Serial ports cannot
-be connected to the host's ports or to a network.
+Not emulated: joysticks, cassette storage, CGA snow and CGA composite colour. Serial ports cannot be connected to the
+host's ports or to a network.
 
 ## ROM images
 
@@ -64,6 +65,15 @@ Ctrl+F11 (release the mouse) and Ctrl+F12 (send Ctrl+Alt+Del).
 
 Set a serial port to **Microsoft serial mouse** under **Settings > Ports** and load a mouse driver in DOS. Click in the
 machine's picture to capture the mouse; Ctrl+F11 or the middle button releases it.
+
+### Math coprocessor
+
+Tick **Coprocessor** on the first page of the settings to fit an 8087, or an 80287 in the PC/AT and generic 286.
+fluxBox sets the DIP switch or the CMOS memory to match. Only programs written for a coprocessor get faster.
+
+It is calculated in software with the full 80-bit precision, and behaves like Intel's chips before the 387: for
+example, it has no `FSIN`, and infinity has no sign until a program selects affine mode. Results are rounded correctly,
+so the last digit of a logarithm or tangent can differ from the real chip's.
 
 ### PC/AT and generic 286
 

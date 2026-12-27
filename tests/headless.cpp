@@ -5,13 +5,14 @@
 // Options: --pc | --xt | --clone | --at | --286, --bios KEY, --mhz N, --ram KB,
 //          --mda | --cga | --ega, --drives N, --fda FILE, --fdb FILE, --protect,
 //          --drive-type 360|720|1200|1440 (both drives), --hd0 FILE, --hd1 FILE,
-//          --mouse 1|2, --serial 1|2 (nothing attached), --record 1|2=FILE, --cmos FILE
+//          --fpu (8087 or 80287), --mouse 1|2, --serial 1|2 (nothing attached), --record 1|2=FILE, --cmos FILE
 // Actions, run in order:
 //   wait=SECONDS          emulate for that long
 //   until=TEXT[@SECONDS]  run until TEXT is on screen; fail after SECONDS (60)
 //   type=TEXT             type TEXT; \n is Enter, \e is Esc, \pN is F-key N (1-9)
 //   expect-ram=KB         check the BIOS's memory size word (0040:0013)
 //   expect-disks=N        check the BIOS's hard disk count (0040:0075)
+//   expect-fpu=0|1        check the coprocessor bit of the BIOS's equipment word (0040:0010)
 //   expect-post=HH         check the last value an AT BIOS wrote to port 80h
 //   mouse=DX,DY[,BUTTONS] move the serial mouse
 //   text                  print the text screen
@@ -125,6 +126,7 @@ int main(int argc, char **argv)
         else if (a == "--at") config.machine = fb::MachineType::At5170;
         else if (a == "--286") config.machine = fb::MachineType::Generic286;
         else if (a == "--mhz") config.cpuMhz = std::atoi(value().c_str());
+        else if (a == "--fpu") config.fpu = true;
         else if (a == "--ega") config.video = fb::VideoType::Ega;
         else if (a == "--cmos") config.cmosFile = value();
         else if (a == "--drive-type") {
@@ -201,6 +203,11 @@ int main(int argc, char **argv)
         } else if (verb == "expect-ram" || verb == "expect-disks") {
             const bool ram = verb == "expect-ram";
             const int got = ram ? m.peek(0x413) | m.peek(0x414) << 8 : m.peek(0x475);
+            if (got != std::atoi(arg.c_str()))
+                fail("FAILED: " + a + ", got " + std::to_string(got));
+            std::printf("%s ok\n", a.c_str());
+        } else if (verb == "expect-fpu") {
+            const int got = m.peek(0x410) >> 1 & 1;
             if (got != std::atoi(arg.c_str()))
                 fail("FAILED: " + a + ", got " + std::to_string(got));
             std::printf("%s ok\n", a.c_str());

@@ -5,6 +5,8 @@
 // 8088's extra bus cycle per word access and a 4-byte prefetch queue model.
 #pragma once
 
+#include "fpu8087.h"
+
 #include <cstdint>
 
 namespace fb {
@@ -50,6 +52,7 @@ public:
     int step();
 
     void raiseNmi() { nmi_ = true; }
+    void attach(Fpu *fpu) { fpu_ = fpu; }  // an 8087 sharing the bus
     void fillPrefetchQueue() { queue_ = 4; }
 
     bool halted() const { return halted_; }
@@ -110,9 +113,11 @@ private:
     void stringOp(uint8_t op);
     void divide8(uint8_t divisor, bool isSigned);
     void divide16(uint16_t divisor, bool isSigned);
+    void escape(uint8_t op);
     int finishTiming();
 
     CpuBus &bus_;
+    Fpu *fpu_ = nullptr;
     uint16_t flags_ = AlwaysSet;
 
     bool halted_ = false;
@@ -120,6 +125,7 @@ private:
     bool inhibitInterrupts_ = false;  // one-instruction shadow after MOV SS / STI
     bool intrSampledEarly_ = false;   // the last instruction ended with an I/O write
     bool inRep_ = false;              // between iterations of a REP string op
+    bool waiting_ = false;            // WAIT found the TEST pin inactive
     uint16_t repResumeIp_ = 0;        // where an interrupted REP resumes
 
     // Per-instruction decode state.
@@ -127,6 +133,7 @@ private:
     enum { RepNone, RepNz, RepZ } rep_ = RepNone;
     int mod_ = 0, reg_ = 0, rm_ = 0;
     uint16_t eaSeg_ = 0, eaOff_ = 0;
+    uint16_t opcodeIp_ = 0;           // of the opcode itself, after any prefixes
 
     // Per-instruction timing state.
     int clocks_ = 0;
