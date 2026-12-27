@@ -1,0 +1,9 @@
+/build*/
+/dist/
+CMakeUserPresets.json
+.vscode/
+# IBM's ROMs are copyrighted; never commit them.
+/roms/
+*.rom
+*.bin
+*.img

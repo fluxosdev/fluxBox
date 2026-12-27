@@ -1,0 +1,35 @@
+// The 83-key PC/XT keyboard and the motherboard shift register it feeds.
+#pragma once
+
+#include <cstdint>
+#include <deque>
+
+namespace fb {
+
+class Keyboard {
+public:
+    void reset();
+
+    void keyEvent(uint8_t scancode, bool pressed);
+
+    // Port B lines: clockEnable is PB6, clear is PB7.
+    void setControl(bool clockEnable, bool clear);
+    void tick(int clocks);
+
+    uint8_t data() const { return shift_; }
+    bool irq() const { return full_; }
+
+private:
+    static constexpr int kClocksPerByte = 4800;    // ~1 ms serial transfer
+    static constexpr int kResetHoldClocks = 40000; // clock held low this long = reset
+    static constexpr int kSelfTestClocks = 24000;
+
+    std::deque<uint8_t> queue_;
+    uint8_t shift_ = 0;
+    bool full_ = false;
+    bool clockEnable_ = true, clear_ = false;
+    int64_t lowClocks_ = 0;
+    int delay_ = 0;
+};
+
+} // namespace fb

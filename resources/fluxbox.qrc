@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file>fluxbox.png</file>
+    </qresource>
+</RCC>

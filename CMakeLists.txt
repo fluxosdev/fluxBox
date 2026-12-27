@@ -1,0 +1,78 @@
+cmake_minimum_required(VERSION 3.21)
+project(fluxBox VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+include(CTest)
+
+if(MSVC)
+    add_compile_options(/W4 /permissive- /utf-8)
+    add_compile_definitions(NOMINMAX)
+else()
+    add_compile_options(-Wall -Wextra)
+endif()
+
+# The emulated hardware. No Qt here, so it can be tested on its own.
+add_library(fluxbox-core STATIC
+    src/core/config.cpp
+    src/core/cpu8088.cpp
+    src/core/crtc6845.cpp
+    src/core/disk_image.cpp
+    src/core/dma8237.cpp
+    src/core/fdc765.cpp
+    src/core/hdc_xebec.cpp
+    src/core/keyboard.cpp
+    src/core/machine.cpp
+    src/core/pic8259.cpp
+    src/core/pit8253.cpp
+    src/core/roms.cpp
+    src/core/video.cpp
+)
+target_include_directories(fluxbox-core PUBLIC src)
+
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 QUIET OPTIONAL_COMPONENTS Multimedia)
+qt_standard_project_setup()
+
+# Everything except main(), shared with the tests.
+qt_add_library(fluxbox-ui STATIC
+    src/ui/audio_output.cpp src/ui/audio_output.h
+    src/ui/config_file.cpp src/ui/config_file.h
+    src/ui/disk_dialogs.cpp src/ui/disk_dialogs.h
+    src/ui/emulator_thread.cpp src/ui/emulator_thread.h
+    src/ui/keymap.cpp src/ui/keymap.h
+    src/ui/main_window.cpp src/ui/main_window.h
+    src/ui/rom_finder.cpp src/ui/rom_finder.h
+    src/ui/screen_widget.cpp src/ui/screen_widget.h
+    src/ui/settings_dialog.cpp src/ui/settings_dialog.h
+)
+target_link_libraries(fluxbox-ui PUBLIC fluxbox-core Qt6::Widgets)
+if(Qt6Multimedia_FOUND)
+    target_link_libraries(fluxbox-ui PRIVATE Qt6::Multimedia)
+    target_compile_definitions(fluxbox-ui PRIVATE FLUXBOX_AUDIO)
+else()
+    message(STATUS "Qt Multimedia not found: building without PC speaker sound")
+endif()
+
+qt_add_executable(fluxBox WIN32 src/main.cpp resources/fluxbox.qrc)
+target_link_libraries(fluxBox PRIVATE fluxbox-ui)
+target_compile_definitions(fluxBox PRIVATE FLUXBOX_VERSION="${PROJECT_VERSION}")
+if(WIN32)
+    target_sources(fluxBox PRIVATE resources/fluxbox.rc)
+    target_link_libraries(fluxBox PRIVATE winmm)
+endif()
+set_target_properties(fluxBox PROPERTIES AUTORCC ON)
+
+include(GNUInstallDirs)
+install(TARGETS fluxBox)
+qt_generate_deploy_app_script(TARGET fluxBox OUTPUT_SCRIPT deploy_script NO_UNSUPPORTED_PLATFORM_ERROR)
+install(SCRIPT ${deploy_script})
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
