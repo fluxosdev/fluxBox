@@ -2,7 +2,8 @@
 
 A low-level emulator of the 1981 IBM PC (5150) and the 1983 IBM PC/XT (5160), written in C++ with Qt 6.
 
-fluxBox emulates the chips and runs IBM's own BIOS on them; no BIOS call is intercepted or replaced.
+fluxBox emulates the chips and runs a real BIOS on them, either IBM's or the open-source
+[GLaBIOS](https://glabios.org); no BIOS call is intercepted or replaced.
 
 | Part | Emulation |
 | --- | --- |
@@ -21,12 +22,18 @@ IBM's ROMs are copyrighted and not included. Put your copies in a `roms` folder 
 folder under **Configuration > Settings > ROMs**. An installed 86Box ROM set is found automatically. Files are
 recognised by their contents, so names do not matter.
 
+To start without IBM's ROMs, choose **GLaBIOS** under **Configuration > Settings > BIOS**. It comes with fluxBox and
+boots from a disk. Cassette BASIC and hard disks still need IBM's BASIC and Fixed Disk Adapter ROMs.
+
 | Needed for | ROMs |
 | --- | --- |
 | IBM PC | BIOS of 04/24/81, 10/19/81 or 10/27/82, and Cassette BASIC C1.00 or C1.10 |
 | IBM PC/XT | BIOS of 11/08/82, 01/10/86 or 05/09/86 (two chips) |
 | Hard disks | Fixed Disk Adapter BIOS 62X0822 |
 | Correct font | Character ROM 5788005 |
+
+GLaBIOS 0.8.0 is copyright 640KB and contributors, under the GNU GPL v3. Its licence, notices and source are in
+[third_party/glabios](third_party/glabios), and in the `glabios` folder of every package.
 
 ## Using it
 
@@ -86,7 +93,7 @@ run CMake again after installing it.
 ctest --test-dir build -j 8
 ```
 
-The unit tests always run. Two CMake options enable the rest:
+The unit tests always run, as do the GLaBIOS floppy tests if NASM is installed. Two CMake options enable the rest:
 
 - `-DFLUXBOX_ROM_DIR=<folder>` boots every BIOS revision through its self test into BASIC and exercises the floppy
   controller.

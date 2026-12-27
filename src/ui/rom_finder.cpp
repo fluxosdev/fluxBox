@@ -18,9 +18,13 @@ QString userRomFolder()
 
 QStringList romSearchFolders(const std::filesystem::path &configured)
 {
+    // GLaBIOS comes with fluxBox, so it is found wherever the user's ROMs are.
+    const QString program = QCoreApplication::applicationDirPath();
+    const QStringList bundled = {program + "/glabios", program + "/../share/fluxbox/glabios"};
     if (!configured.empty())
-        return {fromPath(configured)};
-    QStringList folders = {QCoreApplication::applicationDirPath() + "/roms"};
+        return QStringList{fromPath(configured)} + bundled;
+    QStringList folders = bundled;
+    folders << program + "/roms";
     if (!isPortable())
         folders << userRomFolder();
     // An existing 86Box ROM set contains everything needed under other names.

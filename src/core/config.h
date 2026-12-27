@@ -18,6 +18,8 @@ enum class BiosVersion {
     Xt1982Nov,  // 11/08/82, 5160 as sold in 1983
     Xt1986Jan,  // 01/10/86
     Xt1986May,  // 05/09/86
+    GlaPc,      // GLaBIOS, open source, shipped with fluxBox
+    GlaXt,
 };
 
 struct FloppyConfig {

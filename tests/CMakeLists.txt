@@ -15,6 +15,26 @@ endif()
 add_executable(fluxbox-headless headless.cpp)
 target_link_libraries(fluxbox-headless PRIVATE fluxbox-core)
 
+# The floppy test boots its own disk (needs NASM). With GLaBIOS, which is in the
+# repository, it runs without any other ROM.
+find_program(NASM nasm)
+if(NASM)
+    add_custom_command(OUTPUT floppy_test.img
+        COMMAND ${NASM} -f bin -o floppy_test.img ${CMAKE_CURRENT_SOURCE_DIR}/floppy_test.asm
+        DEPENDS floppy_test.asm VERBATIM)
+    add_custom_target(floppy_test_image ALL DEPENDS floppy_test.img)
+    function(add_floppy_test name roms machine)
+        add_test(NAME floppy-${name} COMMAND ${CMAKE_COMMAND}
+            -DHEADLESS=$<TARGET_FILE:fluxbox-headless> -DROMS=${roms} -DMACHINE=${machine} -DNAME=${name}
+            ${ARGN} -DIMAGE=${CMAKE_CURRENT_BINARY_DIR}/floppy_test.img
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/floppy_test.cmake)
+    endfunction()
+    foreach(machine pc xt)
+        add_floppy_test(glabios-${machine} ${CMAKE_SOURCE_DIR}/third_party/glabios ${machine}
+            -DBIOS=glabios-${machine})
+    endforeach()
+endif()
+
 if(FLUXBOX_ROM_DIR)
     # Each test cold-boots into Cassette BASIC through the real power-on self
     # test, then runs a program and warm-boots.
@@ -25,18 +45,9 @@ if(FLUXBOX_ROM_DIR)
             ctrl-alt-del wait=2 until=Ok@60)
         set_tests_properties(boot-${name} PROPERTIES TIMEOUT 120)
     endfunction()
-    # Formats, writes and reads drive B from a boot sector (needs NASM).
-    find_program(NASM nasm)
     if(NASM)
-        add_custom_command(OUTPUT floppy_test.img
-            COMMAND ${NASM} -f bin -o floppy_test.img ${CMAKE_CURRENT_SOURCE_DIR}/floppy_test.asm
-            DEPENDS floppy_test.asm VERBATIM)
-        add_custom_target(floppy_test_image ALL DEPENDS floppy_test.img)
         foreach(machine pc xt)
-            add_test(NAME floppy-${machine} COMMAND ${CMAKE_COMMAND}
-                -DHEADLESS=$<TARGET_FILE:fluxbox-headless> -DROMS=${FLUXBOX_ROM_DIR} -DMACHINE=${machine}
-                -DIMAGE=${CMAKE_CURRENT_BINARY_DIR}/floppy_test.img
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/floppy_test.cmake)
+            add_floppy_test(${machine} ${FLUXBOX_ROM_DIR} ${machine})
         endforeach()
     endif()
 

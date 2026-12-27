@@ -69,6 +69,13 @@ if(WIN32)
 endif()
 set_target_properties(fluxBox PROPERTIES AUTORCC ON)
 
+# GLaBIOS, an open-source BIOS, ships next to the program. Its licence (GPLv3)
+# requires the licence text and the source to travel with the ROMs.
+set(glabios ${CMAKE_SOURCE_DIR}/third_party/glabios)
+add_custom_command(TARGET fluxBox POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${glabios} $<TARGET_FILE_DIR:fluxBox>/glabios
+    VERBATIM)
+
 # Windows packages: "cmake --build build --target portable" makes a zip, and
 # "--target installer" makes a setup program (needs NSIS).
 if(WIN32)
@@ -77,6 +84,7 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E rm -rf ${files}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${files}
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fluxBox> ${files}
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${glabios} ${files}/glabios
         COMMAND Qt6::windeployqt --no-translations --compiler-runtime ${files}/fluxBox.exe
         DEPENDS fluxBox
         VERBATIM)
@@ -113,6 +121,11 @@ endif()
 
 include(GNUInstallDirs)
 install(TARGETS fluxBox)
+if(WIN32)
+    install(DIRECTORY ${glabios} DESTINATION ${CMAKE_INSTALL_BINDIR})
+else()
+    install(DIRECTORY ${glabios} DESTINATION ${CMAKE_INSTALL_DATADIR}/fluxbox)
+endif()
 qt_generate_deploy_app_script(TARGET fluxBox OUTPUT_SCRIPT deploy_script NO_UNSUPPORTED_PLATFORM_ERROR)
 install(SCRIPT ${deploy_script})
 

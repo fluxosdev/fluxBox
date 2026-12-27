@@ -40,6 +40,8 @@ const KnownRom kKnownRoms[] = {
     {0xebacb791, 32768, "basic-1.10"},
     {0x0bf56d70, 8192, "font"},               // 5788005
     {0x25920437, 4096, "fixed-disk"},         // 62X0822
+    {0x5b36e11f, 8192, "glabios-pc"},         // 0.8.0, 8P
+    {0x7d32bbca, 8192, "glabios-xt"},         // 0.8.0, 8X
 };
 
 bool readFile(const fs::path &path, Bytes &out)
@@ -129,10 +131,11 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
         for (size_t block = offset / 0x2000; block < (offset + rom.size() + 0x1FFF) / 0x2000; ++block)
             out.present[block] = true;
     };
+    // Returns whether all of it was found.
     auto placeBasic = [&](const std::string &version) {
         if (const Bytes *whole = library.find(version)) {
             place(*whole, 0x6000);
-            return;
+            return true;
         }
         bool all = true;
         const char *const parts[] = {"/f6", "/f8", "/fa", "/fc"};
@@ -142,7 +145,10 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
             else
                 all = false;
         }
-        if (!all)
+        return all;
+    };
+    auto requireBasic = [&](const std::string &version) {
+        if (!placeBasic(version))
             out.warnings.push_back("Cassette BASIC C" + version.substr(6)
                                    + " was not found; the machine can only start from a disk.");
     };
@@ -154,12 +160,20 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
             out.missing.push_back("Custom BIOS image (must exist and be at most 64 KB)");
         else
             place(data, 0x10000 - data.size());
+    } else if (config.bios == BiosVersion::GlaPc || config.bios == BiosVersion::GlaXt) {
+        if (const Bytes *rom = library.find(bios.key))
+            place(*rom, 0xE000);
+        else
+            out.missing.push_back("GLaBIOS (the glabios folder that comes with fluxBox)");
+        // IBM's BASIC is optional here: GLaBIOS starts it if it is present.
+        if (!placeBasic("basic-1.10"))
+            placeBasic("basic-1.00");
     } else if (config.machine == MachineType::Pc5150) {
         if (const Bytes *rom = library.find(bios.key))
             place(*rom, 0xE000);
         else
             out.missing.push_back(std::string("IBM PC BIOS ") + bios.name);
-        placeBasic(config.bios == BiosVersion::Pc1982Oct ? "basic-1.10" : "basic-1.00");
+        requireBasic(config.bios ==BiosVersion::Pc1982Oct ? "basic-1.10" : "basic-1.00");
     } else {
         const Bytes *high = library.find(std::string(bios.key) + "/f8");
         const Bytes *low = library.find(std::string(bios.key) + "/f0");

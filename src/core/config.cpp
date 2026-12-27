@@ -13,6 +13,8 @@ const std::vector<BiosInfo> &biosList()
         {BiosVersion::Xt1982Nov, MachineType::Xt5160, "xt-1982-11-08", "11/08/82 (original)", 64, 640, 64, true},
         {BiosVersion::Xt1986Jan, MachineType::Xt5160, "xt-1986-01-10", "01/10/86", 256, 640, 64, true},
         {BiosVersion::Xt1986May, MachineType::Xt5160, "xt-1986-05-09", "05/09/86", 256, 640, 64, true},
+        {BiosVersion::GlaPc, MachineType::Pc5150, "glabios-pc", "GLaBIOS 0.8.0 (open source)", 16, 640, 32, true},
+        {BiosVersion::GlaXt, MachineType::Xt5160, "glabios-xt", "GLaBIOS 0.8.0 (open source)", 64, 640, 64, true},
     };
     return list;
 }

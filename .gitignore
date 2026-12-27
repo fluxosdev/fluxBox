@@ -7,3 +7,5 @@ CMakeUserPresets.json
 *.rom
 *.bin
 *.img
+# GLaBIOS is GPL and ships with fluxBox.
+!/third_party/glabios/*.ROM
