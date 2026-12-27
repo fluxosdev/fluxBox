@@ -2,7 +2,7 @@
 //
 //   fluxbox-headless --roms DIR [options] action...
 //
-// Options: --pc | --xt, --bios KEY, --ram KB, --mda | --cga, --drives N,
+// Options: --pc | --xt | --clone, --bios KEY, --ram KB, --mda | --cga, --drives N,
 //          --fda FILE, --fdb FILE, --protect, --hd0 FILE, --hd1 FILE
 // Actions, run in order:
 //   wait=SECONDS          emulate for that long
@@ -110,6 +110,7 @@ int main(int argc, char **argv)
         };
         if (a == "--pc") config.machine = fb::MachineType::Pc5150;
         else if (a == "--xt") config.machine = fb::MachineType::Xt5160;
+        else if (a == "--clone") config.machine = fb::MachineType::XtClone;
         else if (a == "--mda") config.video = fb::VideoType::Mda;
         else if (a == "--cga") config.video = fb::VideoType::Cga;
         else if (a == "--ram") config.ramKb = std::atoi(value().c_str());

@@ -56,7 +56,7 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
                                      {"heads", d.heads}});
     const QJsonObject root{
         {"fluxBoxConfig", kFormatVersion},
-        {"machine", m.machine == fb::MachineType::Pc5150 ? "pc" : "xt"},
+        {"machine", m.machine == fb::MachineType::Pc5150 ? "pc" : m.machine == fb::MachineType::Xt5160 ? "xt" : "xt-clone"},
         {"bios", fb::biosInfo(m.bios).key},
         {"customBios", storedPath(m.customBios, base)},
         {"ramKb", m.ramKb},
@@ -107,11 +107,13 @@ bool loadConfig(const QString &file, EmulatorConfig &out, QString &error)
     fb::MachineConfig &m = c.machine;
 
     const QString machine = root["machine"].toString();
-    if (machine != "pc" && machine != "xt") {
+    if (machine != "pc" && machine != "xt" && machine != "xt-clone") {
         error = QStringLiteral("Unknown machine \"%1\".").arg(machine);
         return false;
     }
-    m.machine = machine == "pc" ? fb::MachineType::Pc5150 : fb::MachineType::Xt5160;
+    m.machine = machine == "pc"   ? fb::MachineType::Pc5150
+                : machine == "xt" ? fb::MachineType::Xt5160
+                                  : fb::MachineType::XtClone;
 
     const QString video = root["video"].toString();
     if (video != "mda" && video != "cga") {

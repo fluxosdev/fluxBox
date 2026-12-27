@@ -1,6 +1,6 @@
 # fluxBox
 
-A low-level emulator of the 1981 IBM PC (5150) and the 1983 IBM PC/XT (5160), written in C++ with Qt 6.
+A low-level emulator of the 1981 IBM PC (5150), the 1983 IBM PC/XT (5160) and a generic XT clone, written in C++ with Qt 6.
 
 fluxBox emulates the chips and runs a real BIOS on them, either IBM's or the open-source
 [GLaBIOS](https://glabios.org); no BIOS call is intercepted or replaced.
@@ -23,7 +23,8 @@ folder under **Configuration > Settings > ROMs**. An installed 86Box ROM set is 
 recognised by their contents, so names do not matter.
 
 To start without IBM's ROMs, choose **GLaBIOS** under **Configuration > Settings > BIOS**. It comes with fluxBox and
-boots from a disk. Cassette BASIC and hard disks still need IBM's BASIC and Fixed Disk Adapter ROMs.
+boots from a disk. The **Generic XT clone** machine always uses it (or a custom BIOS), so it needs no IBM ROM to
+start; it runs at 4.77 MHz, with no turbo mode. Cassette BASIC and hard disks still need IBM's BASIC and Fixed Disk Adapter ROMs.
 
 | Needed for | ROMs |
 | --- | --- |

@@ -15,6 +15,7 @@ const std::vector<BiosInfo> &biosList()
         {BiosVersion::Xt1986May, MachineType::Xt5160, "xt-1986-05-09", "05/09/86", 256, 640, 64, true},
         {BiosVersion::GlaPc, MachineType::Pc5150, "glabios-pc", "GLaBIOS 0.8.0 (open source)", 16, 640, 32, true},
         {BiosVersion::GlaXt, MachineType::Xt5160, "glabios-xt", "GLaBIOS 0.8.0 (open source)", 64, 640, 64, true},
+        {BiosVersion::GlaClone, MachineType::XtClone, "glabios-clone", "GLaBIOS 0.8.0 (open source)", 64, 640, 64, true},
     };
     return list;
 }
@@ -27,7 +28,12 @@ const BiosInfo &biosInfo(BiosVersion v)
 
 BiosVersion defaultBios(MachineType machine)
 {
-    return machine == MachineType::Pc5150 ? BiosVersion::Pc1981Oct : BiosVersion::Xt1982Nov;
+    switch (machine) {
+    case MachineType::Pc5150: return BiosVersion::Pc1981Oct;
+    case MachineType::Xt5160: return BiosVersion::Xt1982Nov;
+    case MachineType::XtClone: break;
+    }
+    return BiosVersion::GlaClone;
 }
 
 std::vector<int> ramSizes(BiosVersion bios)
@@ -49,7 +55,7 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
     const BiosInfo &bios = biosInfo(c.bios);
 
     if (c.customBios.empty() && bios.machine != c.machine)
-        issues.push_back({true, "The selected BIOS belongs to the other machine."});
+        issues.push_back({true, "The selected BIOS belongs to another machine."});
 
     const std::vector<int> sizes = ramSizes(c.bios);
     if (std::find(sizes.begin(), sizes.end(), c.ramKb) == sizes.end())
@@ -59,8 +65,8 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
 
     if (c.floppyDrives < 0 || c.floppyDrives > 2)
         issues.push_back({true, "The machine can have 0, 1 or 2 floppy drives."});
-    if (c.floppyDrives == 0 && c.machine == MachineType::Xt5160)
-        issues.push_back({true, "The PC/XT needs at least one floppy drive: its power-on test "
+    if (c.floppyDrives == 0 && c.machine != MachineType::Pc5150)
+        issues.push_back({true, "An XT needs at least one floppy drive: its power-on test "
                                 "always checks the diskette adapter."});
 
     for (size_t i = 0; i < c.hardDisks.size(); ++i) {

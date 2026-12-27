@@ -29,7 +29,7 @@ if(NASM)
             ${ARGN} -DIMAGE=${CMAKE_CURRENT_BINARY_DIR}/floppy_test.img
             -P ${CMAKE_CURRENT_SOURCE_DIR}/floppy_test.cmake)
     endfunction()
-    foreach(machine pc xt)
+    foreach(machine pc xt clone)
         add_floppy_test(glabios-${machine} ${CMAKE_SOURCE_DIR}/third_party/glabios ${machine}
             -DBIOS=glabios-${machine})
     endforeach()

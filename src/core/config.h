@@ -8,7 +8,7 @@
 
 namespace fb {
 
-enum class MachineType { Pc5150, Xt5160 };
+enum class MachineType { Pc5150, Xt5160, XtClone };  // a clone has the XT's hardware
 enum class VideoType { Mda, Cga };
 
 enum class BiosVersion {
@@ -20,6 +20,7 @@ enum class BiosVersion {
     Xt1986May,  // 05/09/86
     GlaPc,      // GLaBIOS, open source, shipped with fluxBox
     GlaXt,
+    GlaClone,   // GLaBIOS for clone boards
 };
 
 struct FloppyConfig {

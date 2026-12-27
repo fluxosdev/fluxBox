@@ -225,7 +225,9 @@ void MainWindow::updateUi()
     lights_[2]->setVisible(m.hasHardDisk());
 
     machineLabel_->setText(tr("%1, %2 KB, %3")
-                               .arg(m.machine == fb::MachineType::Pc5150 ? tr("IBM PC") : tr("IBM PC/XT"))
+                               .arg(m.machine == fb::MachineType::Pc5150   ? tr("IBM PC")
+                                    : m.machine == fb::MachineType::Xt5160 ? tr("IBM PC/XT")
+                                                                           : tr("XT clone"))
                                .arg(m.ramKb)
                                .arg(m.video == fb::VideoType::Mda ? tr("MDA") : tr("CGA")));
     if (!on || pause_->isChecked())

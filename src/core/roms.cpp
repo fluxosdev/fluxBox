@@ -42,6 +42,7 @@ const KnownRom kKnownRoms[] = {
     {0x25920437, 4096, "fixed-disk"},         // 62X0822
     {0x5b36e11f, 8192, "glabios-pc"},         // 0.8.0, 8P
     {0x7d32bbca, 8192, "glabios-xt"},         // 0.8.0, 8X
+    {0xb48f95e9, 8192, "glabios-clone"},      // 0.8.0, 8T
 };
 
 bool readFile(const fs::path &path, Bytes &out)
@@ -160,7 +161,8 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
             out.missing.push_back("Custom BIOS image (must exist and be at most 64 KB)");
         else
             place(data, 0x10000 - data.size());
-    } else if (config.bios == BiosVersion::GlaPc || config.bios == BiosVersion::GlaXt) {
+    } else if (config.bios == BiosVersion::GlaPc || config.bios == BiosVersion::GlaXt
+               || config.bios == BiosVersion::GlaClone) {
         if (const Bytes *rom = library.find(bios.key))
             place(*rom, 0xE000);
         else

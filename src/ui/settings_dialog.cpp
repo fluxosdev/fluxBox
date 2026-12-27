@@ -135,6 +135,7 @@ QWidget *SettingsDialog::createSystemPage()
     machine_ = new QComboBox;
     machine_->addItem(tr("IBM PC (5150, 1981)"), int(fb::MachineType::Pc5150));
     machine_->addItem(tr("IBM PC/XT (5160, 1983)"), int(fb::MachineType::Xt5160));
+    machine_->addItem(tr("Generic XT clone"), int(fb::MachineType::XtClone));
     form->addRow(tr("Machine:"), machine_);
 
     bios_ = new QComboBox;
