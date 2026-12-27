@@ -3,8 +3,10 @@
 #include "keymap.h"
 
 #include <QDragEnterEvent>
+#include <QCursor>
 #include <QKeyEvent>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPainter>
 
 #include <cstring>
@@ -20,7 +22,14 @@ ScreenWidget::ScreenWidget(QWidget *parent) : QWidget(parent)
 
 void ScreenWidget::setMonitor(fb::VideoType type, const QString &phosphor)
 {
-    if (type == fb::VideoType::Cga) {
+    if (type == fb::VideoType::Ega) {
+        // The 5154: two lines for each colour, worth two thirds and one third.
+        palette_.clear();
+        for (int p = 0; p < 64; ++p) {
+            auto level = [p](int bit) { return (p >> bit & 1) * 0xAA + (p >> (bit + 3) & 1) * 0x55; };
+            palette_ << qRgb(level(2), level(1), level(0));
+        }
+    } else if (type == fb::VideoType::Cga) {
         // The 5153 colour display, which turns dark yellow into brown.
         palette_ = {0xFF000000, 0xFF0000AA, 0xFF00AA00, 0xFF00AAAA, 0xFFAA0000, 0xFFAA00AA,
                     0xFFAA5500, 0xFFAAAAAA, 0xFF555555, 0xFF5555FF, 0xFF55FF55, 0xFF55FFFF,
@@ -73,7 +82,7 @@ void ScreenWidget::paintEvent(QPaintEvent *)
         p.drawText(rect().adjusted(24, 24, -24, -24), Qt::AlignCenter | Qt::TextWordWrap, message_);
         return;
     }
-    // Both monitors have a 4:3 tube.
+    // All the monitors have a 4:3 tube.
     QSize size(4, 3);
     size.scale(rect().size(), Qt::KeepAspectRatio);
     QRect target(QPoint(0, 0), size);
@@ -105,7 +114,7 @@ quint32 ScreenWidget::keyIdentity(const QKeyEvent &event)
 
 bool ScreenWidget::event(QEvent *event)
 {
-    // Claim everything the XT keyboard has before menu shortcuts see it.
+    // Claim everything the emulated keyboard has before menu shortcuts see it.
     if (event->type() == QEvent::ShortcutOverride) {
         if (xtScancode(*static_cast<QKeyEvent *>(event))) {
             event->accept();
@@ -151,7 +160,75 @@ void ScreenWidget::releaseAllKeys()
 void ScreenWidget::focusOutEvent(QFocusEvent *event)
 {
     releaseAllKeys();
+    setMouseCaptured(false);
     QWidget::focusOutEvent(event);
+}
+
+// ---------------------------------------------------------------------------
+// Mouse
+// ---------------------------------------------------------------------------
+
+void ScreenWidget::setMouseAttached(bool attached)
+{
+    mouseAttached_ = attached;
+    if (!attached)
+        setMouseCaptured(false);
+}
+
+void ScreenWidget::setMouseCaptured(bool on)
+{
+    if (on == captured_ || (on && !mouseAttached_))
+        return;
+    captured_ = on;
+    if (on) {
+        grabMouse(Qt::BlankCursor);
+        setMouseTracking(true);
+        QCursor::setPos(mapToGlobal(rect().center()));
+    } else {
+        setMouseTracking(false);
+        releaseMouse();
+        emit mouseMoved(0, 0, 0);  // let go of any button
+    }
+    emit mouseCaptureChanged(on);
+}
+
+void ScreenWidget::sendMouse(const QMouseEvent &event)
+{
+    // The pointer is put back in the middle after every move, so it never runs
+    // into the edge of the screen. That causes one more event, with no motion.
+    const QPoint centre = mapToGlobal(rect().center());
+    const QPoint moved = event.globalPosition().toPoint() - centre;
+    if (!moved.isNull())
+        QCursor::setPos(centre);
+    else if (event.type() == QEvent::MouseMove)
+        return;
+    emit mouseMoved(moved.x(), moved.y(),
+                    (event.buttons() & Qt::LeftButton ? 1 : 0) | (event.buttons() & Qt::RightButton ? 2 : 0));
+}
+
+void ScreenWidget::mousePressEvent(QMouseEvent *event)
+{
+    if (!captured_) {
+        if (event->button() == Qt::LeftButton)
+            setMouseCaptured(true);
+        return;
+    }
+    if (event->button() == Qt::MiddleButton)
+        setMouseCaptured(false);
+    else
+        sendMouse(*event);
+}
+
+void ScreenWidget::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (captured_)
+        sendMouse(*event);
+}
+
+void ScreenWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    if (captured_)
+        sendMouse(*event);
 }
 
 // ---------------------------------------------------------------------------

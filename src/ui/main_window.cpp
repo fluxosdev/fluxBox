@@ -34,10 +34,17 @@ QString diskFilter() { return MainWindow::tr("Disk images (*.img *.ima *.dsk);;A
 bool sameHardware(const fb::MachineConfig &a, const fb::MachineConfig &b)
 {
     auto sameDisk = [](const fb::HardDiskConfig &x, const fb::HardDiskConfig &y) {
-        return x.image == y.image && x.cylinders == y.cylinders && x.heads == y.heads;
+        return x.image == y.image && x.cylinders == y.cylinders && x.heads == y.heads
+               && x.sectors == y.sectors;
+    };
+    auto samePort = [](const fb::SerialConfig &x, const fb::SerialConfig &y) {
+        return x.type == y.type && x.file == y.file;
     };
     return a.machine == b.machine && a.bios == b.bios && a.customBios == b.customBios && a.ramKb == b.ramKb
-           && a.video == b.video && a.floppyDrives == b.floppyDrives && a.romDirectory == b.romDirectory
+           && a.cpuMhz == b.cpuMhz && a.video == b.video && a.customVideoBios == b.customVideoBios
+           && a.floppyDrives == b.floppyDrives && a.floppyType(0) == b.floppyType(0)
+           && a.floppyType(1) == b.floppyType(1) && a.romDirectory == b.romDirectory
+           && samePort(a.serial[0], b.serial[0]) && samePort(a.serial[1], b.serial[1])
            && sameDisk(a.hardDisks[0], b.hardDisks[0]) && sameDisk(a.hardDisks[1], b.hardDisks[1]);
 }
 
@@ -53,6 +60,17 @@ MainWindow::MainWindow() : audio_(std::make_unique<AudioOutput>())
     connect(screen_, &ScreenWidget::keyChanged, this, [this](uint8_t code, bool pressed) {
         if (thread_)
             thread_->post([=](fb::Machine &m) { m.key(code, pressed); });
+    });
+    connect(screen_, &ScreenWidget::mouseMoved, this, [this](int dx, int dy, int buttons) {
+        if (thread_)
+            thread_->post([=](fb::Machine &m) { m.moveMouse(dx, dy, buttons); });
+    });
+    connect(screen_, &ScreenWidget::mouseCaptureChanged, this, [this](bool captured) {
+        releaseMouse_->setEnabled(captured);
+        if (captured)
+            statusBar()->showMessage(tr("Ctrl+F11 or the middle button releases the mouse"));
+        else
+            statusBar()->clearMessage();
     });
     connect(screen_, &ScreenWidget::fileDropped, this, [this](const QString &file) {
         if (file.endsWith(".fluxbox", Qt::CaseInsensitive)) {
@@ -97,16 +115,19 @@ void MainWindow::createActions()
     speedGroup_ = new QActionGroup(this);
     for (int percent : {100, 200, 400, 0}) {
         QAction *a = speed->addAction(percent == 0     ? tr("Unlimited")
-                                      : percent == 100 ? tr("100% (4.77 MHz)")
+                                      : percent == 100 ? tr("100% (original speed)")
                                                        : tr("%1%").arg(percent));
         a->setCheckable(true);
         a->setData(percent);
         speedGroup_->addAction(a);
         connect(a, &QAction::triggered, this, [this, percent] { setSpeed(percent); });
     }
+    releaseMouse_ = machine->addAction(tr("Release &Mouse"), QKeySequence("Ctrl+F11"), this,
+                                       [this] { screen_->setMouseCaptured(false); });
+    releaseMouse_->setEnabled(false);
     machine->addSeparator();
     paste_ = machine->addAction(tr("&Type Clipboard Text"), this, &MainWindow::pasteText);
-    QAction *mute = machine->addAction(tr("&Mute Speaker"));
+    QAction *mute = machine->addAction(tr("M&ute Speaker"));
     mute->setCheckable(true);
     connect(mute, &QAction::toggled, this, [this](bool on) { audio_->setMuted(on); });
     machine->addSeparator();
@@ -149,6 +170,7 @@ void MainWindow::createActions()
     addAction(fullScreen_);  // these must keep working with the menu bar hidden
     addAction(pause_);
     addAction(ctrlAltDel_);
+    addAction(releaseMouse_);
     QAction *smooth = view->addAction(tr("&Smooth Scaling"));
     smooth->setCheckable(true);
     smooth->setChecked(QSettings().value("smoothScaling", true).toBool());
@@ -161,8 +183,8 @@ void MainWindow::createActions()
 
     menuBar()->addMenu(tr("&Help"))->addAction(tr("&About fluxBox"), this, [this] {
         QMessageBox::about(this, tr("About fluxBox"),
-                           tr("<b>fluxBox %1</b><p>A low-level emulator of the 1981 IBM PC and 1983 "
-                              "IBM PC/XT.</p>").arg(QApplication::applicationVersion()));
+                           tr("<b>fluxBox %1</b><p>A low-level emulator of the IBM PC, PC/XT and PC/AT "
+                              "and compatible computers.</p>").arg(QApplication::applicationVersion()));
     });
 
     QToolBar *bar = addToolBar(tr("Main"));
@@ -224,12 +246,12 @@ void MainWindow::updateUi()
     }
     lights_[2]->setVisible(m.hasHardDisk());
 
-    machineLabel_->setText(tr("%1, %2 KB, %3")
-                               .arg(m.machine == fb::MachineType::Pc5150   ? tr("IBM PC")
-                                    : m.machine == fb::MachineType::Xt5160 ? tr("IBM PC/XT")
-                                                                           : tr("XT clone"))
-                               .arg(m.ramKb)
-                               .arg(m.video == fb::VideoType::Mda ? tr("MDA") : tr("CGA")));
+    const QString names[] = {tr("IBM PC"), tr("IBM PC/XT"), tr("XT clone"), tr("IBM PC/AT"), tr("Generic 286")};
+    const QString adapters[] = {tr("MDA"), tr("CGA"), tr("EGA")};
+    QString name = names[int(m.machine)];
+    if (m.isAt())
+        name = tr("%1, %2 MHz").arg(name).arg(m.clockMhz());
+    machineLabel_->setText(tr("%1, %2 KB, %3").arg(name).arg(m.ramKb).arg(adapters[int(m.video)]));
     if (!on || pause_->isChecked())
         speedLabel_->setText(on ? tr("Paused") : tr("Off"));
     if (!on)
@@ -237,8 +259,8 @@ void MainWindow::updateUi()
                                 "Configuration > Settings changes the hardware."));
     screen_->setMonitor(on ? runningVideo_ : m.video, config_.phosphor);
 
-    const QString name = configFile_.isEmpty() ? tr("Untitled") : QFileInfo(configFile_).completeBaseName();
-    setWindowTitle(tr("%1[*] - fluxBox").arg(name));
+    const QString title = configFile_.isEmpty() ? tr("Untitled") : QFileInfo(configFile_).completeBaseName();
+    setWindowTitle(tr("%1[*] - fluxBox").arg(title));
     setWindowModified(modified_);
 }
 
@@ -430,13 +452,20 @@ bool MainWindow::powerOn()
         return false;
     }
 
-    auto machine = std::make_unique<fb::Machine>(config_.machine, std::move(roms));
+    fb::MachineConfig hardware = config_.machine;
+    if (hardware.isAt() && !configFile_.isEmpty()) {
+        // The battery-backed setup memory lives next to the configuration.
+        const QFileInfo file(configFile_);
+        hardware.cmosFile = toPath(file.dir().filePath(file.completeBaseName() + ".nvr"));
+    }
+    auto machine = std::make_unique<fb::Machine>(hardware, std::move(roms));
     QStringList problems;
     for (const std::string &error : machine->diskErrors())
         problems << QString::fromStdString(error);
 
     runningVideo_ = config_.machine.video;
     screen_->setMonitor(runningVideo_, config_.phosphor);
+    screen_->setMouseAttached(machine->hasMouse());
     screen_->showFrame(machine->video().frame());
     thread_ = std::make_unique<EmulatorThread>(
         std::move(machine), [this](const std::vector<int16_t> &samples) { audio_->write(samples); });
@@ -455,13 +484,14 @@ bool MainWindow::powerOn()
     screen_->setFocus();
 
     if (!problems.isEmpty())
-        QMessageBox::warning(this, tr("Disk Problem"),
-                             tr("The machine started without some of its disks:\n\n%1").arg(problems.join("\n\n")));
+        QMessageBox::warning(this, tr("Machine Problem"),
+                             tr("The machine started, but not everything could be attached:\n\n%1").arg(problems.join("\n\n")));
     return true;
 }
 
 void MainWindow::powerOff()
 {
+    screen_->setMouseAttached(false);
     thread_.reset();
     pause_->setChecked(false);
     showDiskActivity(0);
@@ -540,7 +570,7 @@ void MainWindow::insertFloppyImage(int drive, const QString &file)
     fb::FloppyConfig &slot = config_.machine.floppies[size_t(drive)];
     // Open it here first so that a bad image is reported straight away.
     std::string error;
-    if (!fb::DiskImage::openFloppy(toPath(file), true, error)) {
+    if (!fb::DiskImage::openFloppy(toPath(file), true, error, config_.machine.floppyType(drive))) {
         QMessageBox::warning(this, tr("Insert Floppy"),
                              tr("%1 cannot be used.\n\n%2")
                                  .arg(QFileInfo(file).fileName(), QString::fromStdString(error)));

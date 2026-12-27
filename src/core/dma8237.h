@@ -1,4 +1,4 @@
-// Intel 8237A DMA controller with the PC's 4-bit page registers.
+// Intel 8237A DMA controller and the page registers that extend its addresses.
 #pragma once
 
 #include <cstdint>
@@ -26,8 +26,8 @@ public:
 
     uint8_t read(int reg);
     void write(int reg, uint8_t v);
-    uint8_t readPage(int reg) const { return page_[reg & 3]; }
-    void writePage(int reg, uint8_t v) { page_[reg & 3] = v & 0x0F; }
+    // The page register is outside the chip; boards differ in where it answers.
+    void setPage(int channel, uint8_t v) { page_[channel & 3] = v; }
 
 private:
     struct Channel {

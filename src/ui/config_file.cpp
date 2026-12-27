@@ -28,6 +28,24 @@ std::filesystem::path resolvedPath(const QJsonValue &value, const QDir &base)
     return s.isEmpty() ? std::filesystem::path() : toPath(QDir::cleanPath(base.absoluteFilePath(s)));
 }
 
+// Names used in configuration files, by enumerator.
+constexpr const char *kMachines[] = {"pc", "xt", "xt-clone", "at", "286"};
+constexpr const char *kVideo[] = {"mda", "cga", "ega"};
+constexpr const char *kFloppyTypes[] = {"", "360K", "1.2M", "720K", "1.44M"};
+constexpr const char *kSerial[] = {"none", "open", "mouse", "file"};
+
+template <typename Enum, size_t N>
+bool fromName(const QString &name, const char *const (&names)[N], Enum &out)
+{
+    for (size_t i = 0; i < N; ++i) {
+        if (!name.isEmpty() && name == QLatin1String(names[i])) {
+            out = Enum(i);
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::filesystem::path toPath(const QString &s)
@@ -48,22 +66,30 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
     QJsonArray floppies;
     for (const fb::FloppyConfig &f : m.floppies)
         floppies.append(QJsonObject{{"image", storedPath(f.image, base)},
-                                    {"writeProtect", f.writeProtect}});
+                                    {"writeProtect", f.writeProtect},
+                                    {"type", kFloppyTypes[int(f.type)]}});
     QJsonArray hardDisks;
     for (const fb::HardDiskConfig &d : m.hardDisks)
         hardDisks.append(QJsonObject{{"image", storedPath(d.image, base)},
                                      {"cylinders", d.cylinders},
-                                     {"heads", d.heads}});
+                                     {"heads", d.heads},
+                                     {"sectors", d.sectors}});
+    QJsonArray serial;
+    for (const fb::SerialConfig &s : m.serial)
+        serial.append(QJsonObject{{"device", kSerial[int(s.type)]}, {"file", storedPath(s.file, base)}});
     const QJsonObject root{
         {"fluxBoxConfig", kFormatVersion},
-        {"machine", m.machine == fb::MachineType::Pc5150 ? "pc" : m.machine == fb::MachineType::Xt5160 ? "xt" : "xt-clone"},
+        {"machine", kMachines[int(m.machine)]},
         {"bios", fb::biosInfo(m.bios).key},
         {"customBios", storedPath(m.customBios, base)},
+        {"cpuMhz", m.cpuMhz},
         {"ramKb", m.ramKb},
-        {"video", m.video == fb::VideoType::Mda ? "mda" : "cga"},
+        {"video", kVideo[int(m.video)]},
+        {"customVideoBios", storedPath(m.customVideoBios, base)},
         {"floppyDrives", m.floppyDrives},
         {"floppies", floppies},
         {"hardDisks", hardDisks},
+        {"serial", serial},
         {"romDirectory", storedPath(m.romDirectory, base)},
         {"speedPercent", config.speedPercent},
         {"phosphor", config.phosphor},
@@ -107,20 +133,16 @@ bool loadConfig(const QString &file, EmulatorConfig &out, QString &error)
     fb::MachineConfig &m = c.machine;
 
     const QString machine = root["machine"].toString();
-    if (machine != "pc" && machine != "xt" && machine != "xt-clone") {
+    if (!fromName(machine, kMachines, m.machine)) {
         error = QStringLiteral("Unknown machine \"%1\".").arg(machine);
         return false;
     }
-    m.machine = machine == "pc"   ? fb::MachineType::Pc5150
-                : machine == "xt" ? fb::MachineType::Xt5160
-                                  : fb::MachineType::XtClone;
 
     const QString video = root["video"].toString();
-    if (video != "mda" && video != "cga") {
+    if (!fromName(video, kVideo, m.video)) {
         error = QStringLiteral("Unknown display adapter \"%1\".").arg(video);
         return false;
     }
-    m.video = video == "mda" ? fb::VideoType::Mda : fb::VideoType::Cga;
 
     m.bios = fb::defaultBios(m.machine);
     if (const QString key = root["bios"].toString(); !key.isEmpty()) {
@@ -137,6 +159,8 @@ bool loadConfig(const QString &file, EmulatorConfig &out, QString &error)
         }
     }
     m.customBios = resolvedPath(root["customBios"], base);
+    m.customVideoBios = resolvedPath(root["customVideoBios"], base);
+    m.cpuMhz = root["cpuMhz"].toInt();
     m.ramKb = root["ramKb"].toInt(m.ramKb);
     m.floppyDrives = root["floppyDrives"].toInt(m.floppyDrives);
     m.romDirectory = resolvedPath(root["romDirectory"], base);
@@ -144,12 +168,29 @@ bool loadConfig(const QString &file, EmulatorConfig &out, QString &error)
     const QJsonArray floppies = root["floppies"].toArray();
     for (qsizetype i = 0; i < qsizetype(m.floppies.size()) && i < floppies.size(); ++i) {
         const QJsonObject f = floppies[i].toObject();
-        m.floppies[size_t(i)] = {resolvedPath(f["image"], base), f["writeProtect"].toBool()};
+        fb::FloppyConfig &floppy = m.floppies[size_t(i)];
+        floppy.image = resolvedPath(f["image"], base);
+        floppy.writeProtect = f["writeProtect"].toBool();
+        if (const QString type = f["type"].toString(); !type.isEmpty() && !fromName(type, kFloppyTypes, floppy.type)) {
+            error = QStringLiteral("Unknown floppy drive type \"%1\".").arg(type);
+            return false;
+        }
     }
     const QJsonArray hardDisks = root["hardDisks"].toArray();
     for (qsizetype i = 0; i < qsizetype(m.hardDisks.size()) && i < hardDisks.size(); ++i) {
         const QJsonObject d = hardDisks[i].toObject();
-        m.hardDisks[size_t(i)] = {resolvedPath(d["image"], base), d["cylinders"].toInt(), d["heads"].toInt()};
+        m.hardDisks[size_t(i)] = {resolvedPath(d["image"], base), d["cylinders"].toInt(), d["heads"].toInt(),
+                                 d["sectors"].toInt()};
+    }
+    const QJsonArray serial = root["serial"].toArray();
+    for (qsizetype i = 0; i < qsizetype(m.serial.size()) && i < serial.size(); ++i) {
+        const QJsonObject s = serial[i].toObject();
+        fb::SerialConfig &port = m.serial[size_t(i)];
+        if (!fromName(s["device"].toString("none"), kSerial, port.type)) {
+            error = QStringLiteral("Unknown serial device \"%1\".").arg(s["device"].toString());
+            return false;
+        }
+        port.file = resolvedPath(s["file"], base);
     }
 
     c.speedPercent = qBound(0, root["speedPercent"].toInt(100), 1000);

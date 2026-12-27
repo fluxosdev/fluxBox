@@ -8,8 +8,6 @@ namespace fb {
 
 namespace {
 constexpr int64_t kClocksPerMs = Fdc765::kClockHz / 1000;
-constexpr int64_t kRotation = Fdc765::kClockHz / 5;               // 300 rpm
-constexpr int64_t kClocksPerByte = Fdc765::kClockHz * 8LL / 250000; // 250 kbit/s
 
 enum Op : uint8_t {
     ReadTrack = 0x02, Specify = 0x03, SenseDrive = 0x04, WriteData = 0x05, ReadData = 0x06,
@@ -21,9 +19,11 @@ enum Op : uint8_t {
 void Fdc765::reset()
 {
     dor_ = 0;
+    rate_ = 2;
     for (Drive &d : drive_) {
         d.cylinder = 0;
         d.active = false;
+        d.changed = true;
     }
     controllerReset();
 }
@@ -73,6 +73,13 @@ uint8_t Fdc765::read(int port)
         }
         return v;
     }
+    if (port == 7 && highDensity_) {
+        const int selected = selectedDrive();
+        // A 360K drive has no disk change line.
+        const bool changed = selected >= 0 && drive_[size_t(selected)].type != FloppyType::K360
+                             && drive_[size_t(selected)].changed;
+        return changed ? 0xFF : 0x7F;
+    }
     return 0xFF;
 }
 
@@ -92,6 +99,10 @@ void Fdc765::write(int port, uint8_t v)
             }
             seekIrq_ = true;
         }
+        return;
+    }
+    if (port == 7 && highDensity_) {
+        rate_ = v & 3;
         return;
     }
     if (port != 5 || !(dor_ & 0x04) || phase_ != Phase::Command)
@@ -190,13 +201,44 @@ void Fdc765::startSeek(int target, bool recalibrate)
     } else if (d) {
         // A 360K drive's head hits a stop just past track 40; the 1986 BIOS
         // relies on that to tell it from an 80-track drive.
-        const bool eightyTrack = d->image && d->image->geometry().cylinders > 42;
+        const bool eightyTrack = d->type == FloppyType::DoubleDensity
+                                     ? d->image && d->image->geometry().cylinders > 42
+                                     : d->type != FloppyType::K360;
         d->cylinder = std::clamp(d->cylinder + target - u.pcn, 0, eightyTrack ? 82 : 41);
     }
     u.pcn = uint8_t(target);
+    if (d && d->image && steps)
+        d->changed = false;
 }
 
 bool Fdc765::driveReady() const { return selectedDrive() == mediaDrive_ && media().image; }
+
+// Whether the selected data rate is the one the disk was recorded at.
+bool Fdc765::rateMatches() const
+{
+    const Drive &d = media();
+    if (!highDensity_ || d.type == FloppyType::DoubleDensity)
+        return true;
+    if (d.image->geometry().sectors > 9)
+        return rate_ == 0;
+    return rate_ == (d.type == FloppyType::M1_2 ? 1 : 2);  // that drive spins faster
+}
+
+// The track on the disk under the heads: a 1.2M drive takes two steps per
+// track of a 40-track disk.
+int Fdc765::mediaCylinder() const
+{
+    const Drive &d = media();
+    return d.type == FloppyType::M1_2 && d.image->geometry().cylinders == 40 ? d.cylinder / 2 : d.cylinder;
+}
+
+int64_t Fdc765::rotation() const { return kClockHz / (media().type == FloppyType::M1_2 ? 6 : 5); }
+
+int64_t Fdc765::clocksPerByte() const
+{
+    static const int kbits[4] = {500, 300, 250, 250};
+    return int64_t(kClockHz) * 8 / (kbits[highDensity_ ? rate_ : 2] * 1000);
+}
 
 void Fdc765::beginExecution()
 {
@@ -214,24 +256,24 @@ void Fdc765::beginExecution()
     delay_ = 0;
 }
 
-int64_t Fdc765::clocksUntilIndex() const { return kRotation - now_ % kRotation; }
+int64_t Fdc765::clocksUntilIndex() const { return rotation() - now_ % rotation(); }
 
 int64_t Fdc765::clocksUntilSector(int sector) const
 {
     const int spt = media().image->geometry().sectors;
-    const int64_t slot = kRotation / spt;
+    const int64_t slot = rotation() / spt;
     const int64_t start = ((sector - 1) % spt) * slot + slot / 8;
-    return (start - now_ % kRotation + kRotation) % kRotation;
+    return (start - now_ % rotation() + rotation()) % rotation();
 }
 
 void Fdc765::startSector()
 {
     const Drive &d = media();
     step_ = Step::WaitSector;
-    if (d.image->contains(c_, head_, r_) && c_ == d.cylinder)
+    if (rateMatches() && d.image->contains(c_, head_, r_) && c_ == mediaCylinder())
         delay_ = clocksUntilSector(r_);
     else
-        delay_ = clocksUntilIndex() + kRotation;  // gives up at the second index hole
+        delay_ = clocksUntilIndex() + rotation();  // gives up at the second index hole
 }
 
 void Fdc765::finishTransfer(uint8_t st0Code, uint8_t st1, uint8_t st2)
@@ -264,17 +306,17 @@ void Fdc765::sectorReached()
 {
     Drive &d = media();
     const DiskGeometry &g = d.image->geometry();
-    const int op = cmd_[0] & 0x1F;
+    const int op = cmd_[0] & 0x1F, cylinder = mediaCylinder();
 
     if (op == ReadId) {
-        if (head_ >= g.heads || d.cylinder >= g.cylinders) {
+        if (head_ >= g.heads || cylinder >= g.cylinders || !rateMatches()) {
             finishTransfer(0x40, 0x01, 0);
             return;
         }
-        const int64_t slot = kRotation / g.sectors;
-        c_ = uint8_t(d.cylinder);
+        const int64_t slot = rotation() / g.sectors;
+        c_ = uint8_t(cylinder);
         h_ = uint8_t(head_);
-        r_ = uint8_t(std::min<int64_t>(now_ % kRotation / slot, g.sectors - 1) + 1);
+        r_ = uint8_t(std::min<int64_t>(now_ % rotation() / slot, g.sectors - 1) + 1);
         n_ = 2;
         finishTransfer(0, 0, 0);
         return;
@@ -294,16 +336,16 @@ void Fdc765::sectorReached()
             return;
         }
         step_ = Step::Transfer;
-        delay_ = kClocksPerByte;
+        delay_ = clocksPerByte();
         return;
     }
 
-    if (head_ >= g.heads || d.cylinder >= g.cylinders) {
+    if (head_ >= g.heads || cylinder >= g.cylinders || !rateMatches()) {
         finishTransfer(0x40, 0x01, 0);  // unformatted: no address marks at all
         return;
     }
-    if (c_ != d.cylinder || h_ != head_ || n_ != 2 || !d.image->contains(c_, head_, r_)) {
-        finishTransfer(0x40, 0x04, c_ != d.cylinder ? 0x10 : 0);
+    if (c_ != cylinder || h_ != head_ || n_ != 2 || !d.image->contains(c_, head_, r_)) {
+        finishTransfer(0x40, 0x04, c_ != cylinder ? 0x10 : 0);
         return;
     }
     if (!writes) {
@@ -317,14 +359,14 @@ void Fdc765::sectorReached()
     d.active = true;
     bufferPos_ = 0;
     step_ = Step::Transfer;
-    delay_ = kClocksPerByte;
+    delay_ = clocksPerByte();
 }
 
 void Fdc765::transferByte()
 {
     const int op = cmd_[0] & 0x1F;
     const bool writes = op == WriteData || op == WriteDeleted || op == FormatTrack;
-    delay_ += kClocksPerByte;
+    delay_ += clocksPerByte();
 
     if (op == FormatTrack) {
         bool tc = false;
@@ -339,7 +381,7 @@ void Fdc765::transferByte()
         c_ = buffer_[0];
         h_ = buffer_[1];
         r_ = buffer_[2];
-        if (buffer_[3] == 2 && c_ == d.cylinder && h_ == head_ && d.image->contains(c_, head_, r_)) {
+        if (buffer_[3] == 2 && rateMatches() && c_ == mediaCylinder() && h_ == head_ && d.image->contains(c_, head_, r_)) {
             std::array<uint8_t, kSectorSize> fill;
             fill.fill(cmd_[5]);
             d.image->write(c_, head_, r_, fill.data());
@@ -348,7 +390,7 @@ void Fdc765::transferByte()
         if (--formatLeft_ == 0)
             finishTransfer(0, 0, 0);
         else
-            delay_ = kRotation / std::max<int>(1, cmd_[3]) - 3 * kClocksPerByte;
+            delay_ = rotation() / std::max<int>(1, cmd_[3]) - 3 * clocksPerByte();
         return;
     }
 
@@ -423,7 +465,7 @@ void Fdc765::tick(int clocks)
             const int op = cmd_[0] & 0x1F;
             if (op == ReadId) {
                 step_ = Step::WaitSector;
-                delay_ = kRotation / media().image->geometry().sectors;
+                delay_ = rotation() / media().image->geometry().sectors;
             } else if (op == FormatTrack) {
                 step_ = Step::WaitSector;
                 delay_ = clocksUntilIndex();

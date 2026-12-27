@@ -118,14 +118,27 @@ void Pit8253::Channel::setGate(bool level)
     }
 }
 
+void Pit8253::Channel::latchCount()
+{
+    if (latchedBytes)
+        return;
+    latch = counter;
+    latchedBytes = access == 3 ? 2 : 1;
+}
+
+void Pit8253::Channel::latchStatus()
+{
+    if (statusLatched)
+        return;
+    status = uint8_t((out ? 0x80 : 0) | (!programmed || load ? 0x40 : 0) | access << 4 | mode << 1 | (bcd ? 1 : 0));
+    statusLatched = true;
+}
+
 void Pit8253::Channel::control(uint8_t v)
 {
     const uint8_t rw = (v >> 4) & 3;
     if (rw == 0) {  // counter latch command
-        if (!latchedBytes) {
-            latch = counter;
-            latchedBytes = access == 3 ? 2 : 1;
-        }
+        latchCount();
         return;
     }
     access = rw;
@@ -137,6 +150,7 @@ void Pit8253::Channel::control(uint8_t v)
     programmed = load = running = strobed = false;
     writeHighNext = readHighNext = false;
     latchedBytes = 0;
+    statusLatched = false;
 }
 
 void Pit8253::Channel::write(uint8_t v)
@@ -178,6 +192,10 @@ void Pit8253::Channel::write(uint8_t v)
 
 uint8_t Pit8253::Channel::read()
 {
+    if (statusLatched) {
+        statusLatched = false;
+        return status;
+    }
     const uint16_t value = latchedBytes ? latch : counter;
     bool high = access == 2;
     if (access == 3) {
@@ -209,6 +227,13 @@ void Pit8253::write(int reg, uint8_t v)
         ch_[reg].write(v);
     else if ((v >> 6) < 3)
         ch_[v >> 6].control(v);
+    else if (readBack_)
+        for (int i = 0; i < 3; ++i) {
+            if (!(v & (2 << i)))
+                continue;
+            if (!(v & 0x20)) ch_[i].latchCount();
+            if (!(v & 0x10)) ch_[i].latchStatus();
+        }
 }
 
 } // namespace fb

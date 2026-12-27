@@ -18,9 +18,12 @@ QString userRomFolder()
 
 QStringList romSearchFolders(const std::filesystem::path &configured)
 {
-    // GLaBIOS comes with fluxBox, so it is found wherever the user's ROMs are.
+    // The open-source BIOSes come with fluxBox, so they are found wherever the
+    // user's own ROMs are.
     const QString program = QCoreApplication::applicationDirPath();
-    const QStringList bundled = {program + "/glabios", program + "/../share/fluxbox/glabios"};
+    QStringList bundled;
+    for (const char *name : {"glabios", "atlas286"})
+        bundled << program + "/" + name << program + "/../share/fluxbox/" + name;
     if (!configured.empty())
         return QStringList{fromPath(configured)} + bundled;
     QStringList folders = bundled;

@@ -1,4 +1,4 @@
-// Intel 8253 programmable interval timer.
+// Intel 8253 programmable interval timer, and the AT's 8254.
 #pragma once
 
 #include <cstdint>
@@ -7,7 +7,8 @@ namespace fb {
 
 class Pit8253 {
 public:
-    void reset() { *this = Pit8253(); }
+    // `readBack`: an 8254, which can report its counters' status.
+    void reset(bool readBack = false) { *this = Pit8253(); readBack_ = readBack; }
 
     void tick();  // one 1.193182 MHz clock on all three counters
     void setGate(int channel, bool level);
@@ -34,15 +35,20 @@ private:
         uint8_t writeLow = 0;
         bool writeHighNext = false;
         bool readHighNext = false;
+        uint8_t status = 0;
+        bool statusLatched = false;
 
         void tick();
         void decrement();
         uint8_t read();
         void write(uint8_t v);
         void control(uint8_t v);
+        void latchCount();
+        void latchStatus();
         void setGate(bool level);
     };
     Channel ch_[3];
+    bool readBack_ = false;
 };
 
 } // namespace fb

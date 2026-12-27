@@ -16,9 +16,7 @@ void Dma8237::reset()
 
 uint32_t Dma8237::address(int channel) const
 {
-    // Page register file wiring: 81h = channel 2, 82h = channel 3, 83h = 0/1.
-    static const int pageIndex[4] = {3, 3, 1, 2};
-    return uint32_t(page_[pageIndex[channel]]) << 16 | ch_[channel].addr;
+    return uint32_t(page_[channel]) << 16 | ch_[channel].addr;
 }
 
 bool Dma8237::advance(int channel)

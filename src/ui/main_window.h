@@ -70,7 +70,7 @@ private:
     std::unique_ptr<EmulatorThread> thread_;
 
     QAction *power_, *reset_, *pause_, *ctrlAltDel_, *paste_, *settings_, *open_, *save_;
-    QAction *screenshot_, *fullScreen_;
+    QAction *screenshot_, *fullScreen_, *releaseMouse_;
     QActionGroup *speedGroup_;
     QMenu *recentMenu_;
     QMenu *floppyMenu_[2];

@@ -44,14 +44,22 @@ QString createFloppyImage(QWidget *parent)
     dialog.setWindowTitle(QObject::tr("New Floppy Image"));
     auto *form = new QFormLayout(&dialog);
     auto *format = new QComboBox;
-    const fb::DiskGeometry formats[] = {{40, 2, 9}, {40, 2, 8}, {40, 1, 9}, {40, 1, 8}};
-    for (const fb::DiskGeometry &g : formats)
-        format->addItem(QObject::tr("%1 KB (%2, %3 sectors per track)")
-                            .arg(g.bytes() / 1024)
-                            .arg(g.heads == 2 ? QObject::tr("double-sided") : QObject::tr("single-sided"))
-                            .arg(g.sectors));
+    struct Format { fb::DiskGeometry geometry; const char *name; };
+    static const Format formats[] = {
+        {{80, 2, 18}, QT_TR_NOOP("1.44 MB (3.5-inch, high density)")},
+        {{80, 2, 9}, QT_TR_NOOP("720 KB (3.5-inch, double density)")},
+        {{80, 2, 15}, QT_TR_NOOP("1.2 MB (5.25-inch, high density)")},
+        {{40, 2, 9}, QT_TR_NOOP("360 KB (5.25-inch, double-sided, 9 sectors)")},
+        {{40, 2, 8}, QT_TR_NOOP("320 KB (5.25-inch, double-sided, 8 sectors)")},
+        {{40, 1, 9}, QT_TR_NOOP("180 KB (5.25-inch, single-sided, 9 sectors)")},
+        {{40, 1, 8}, QT_TR_NOOP("160 KB (5.25-inch, single-sided, 8 sectors)")},
+    };
+    for (const Format &f : formats)
+        format->addItem(QObject::tr(f.name));
+    format->setCurrentIndex(3);
     form->addRow(QObject::tr("Format:"), format);
-    auto *note = new QLabel(QObject::tr("The disk is blank. Use FORMAT in DOS before storing files on it."));
+    auto *note = new QLabel(QObject::tr("The disk is blank. Use FORMAT in DOS before storing files on it. "
+                                        "The PC and PC/XT cannot use the two high-density formats."));
     note->setWordWrap(true);
     form->addRow(note);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -61,19 +69,23 @@ QString createFloppyImage(QWidget *parent)
     form->addRow(buttons);
     if (dialog.exec() != QDialog::Accepted)
         return {};
-    return saveNewImage(parent, dialog.windowTitle(), formats[format->currentIndex()]);
+    return saveNewImage(parent, dialog.windowTitle(), formats[format->currentIndex()].geometry);
 }
 
 QString createHardDiskImage(QWidget *parent, fb::DiskGeometry *geometry)
 {
-    struct Preset { const char *name; int cylinders, heads; };
+    struct Preset { const char *name; int cylinders, heads, sectors; };
     static const Preset presets[] = {
-        {QT_TR_NOOP("10 MB - IBM PC/XT original"), 306, 4},
-        {QT_TR_NOOP("20 MB - 612 cylinders"), 612, 4},
-        {QT_TR_NOOP("20 MB - 615 cylinders"), 615, 4},
-        {QT_TR_NOOP("20 MB - 8 heads"), 306, 8},
-        {QT_TR_NOOP("32 MB - largest single DOS 2/3 partition"), 940, 4},
-        {QT_TR_NOOP("Custom"), 0, 0},
+        {QT_TR_NOOP("10 MB - IBM PC/XT original"), 306, 4, 17},
+        {QT_TR_NOOP("20 MB - 612 cylinders"), 612, 4, 17},
+        {QT_TR_NOOP("20 MB - 615 cylinders"), 615, 4, 17},
+        {QT_TR_NOOP("20 MB - 8 heads"), 306, 8, 17},
+        {QT_TR_NOOP("32 MB - largest single DOS 2/3 partition"), 940, 4, 17},
+        {QT_TR_NOOP("42 MB - AT only"), 980, 5, 17},
+        {QT_TR_NOOP("117 MB - AT only"), 900, 15, 17},
+        {QT_TR_NOOP("250 MB - AT only"), 485, 16, 63},
+        {QT_TR_NOOP("528 MB - AT only, largest size"), 1024, 16, 63},
+        {QT_TR_NOOP("Custom"), 0, 0, 0},
     };
 
     QDialog dialog(parent);
@@ -86,12 +98,16 @@ QString createHardDiskImage(QWidget *parent, fb::DiskGeometry *geometry)
     cylinders->setRange(16, 1024);
     auto *heads = new QSpinBox;
     heads->setRange(1, 16);
+    auto *sectors = new QSpinBox;
+    sectors->setRange(1, 63);
+    sectors->setValue(17);
     auto *size = new QLabel;
     form->addRow(QObject::tr("Drive:"), preset);
     form->addRow(QObject::tr("Cylinders:"), cylinders);
     form->addRow(QObject::tr("Heads:"), heads);
+    form->addRow(QObject::tr("Sectors per track:"), sectors);
     form->addRow(QObject::tr("Size:"), size);
-    auto *note = new QLabel(QObject::tr("All drives have 17 sectors per track. The disk is blank: "
+    auto *note = new QLabel(QObject::tr("The PC and PC/XT need 17 sectors per track. The disk is blank: "
                                         "run FDISK and FORMAT in DOS to use it."));
     note->setWordWrap(true);
     form->addRow(note);
@@ -99,7 +115,7 @@ QString createHardDiskImage(QWidget *parent, fb::DiskGeometry *geometry)
     buttons->button(QDialogButtonBox::Ok)->setText(QObject::tr("Create..."));
     form->addRow(buttons);
 
-    auto chosen = [&] { return fb::DiskGeometry{cylinders->value(), heads->value(), 17}; };
+    auto chosen = [&] { return fb::DiskGeometry{cylinders->value(), heads->value(), sectors->value()}; };
     auto updateSize = [&] {
         size->setText(QObject::tr("%1 MB").arg(QLocale().toString(double(chosen().bytes()) / 1e6, 'f', 1)));
     };
@@ -109,13 +125,16 @@ QString createHardDiskImage(QWidget *parent, fb::DiskGeometry *geometry)
         if (!custom) {
             cylinders->setValue(p.cylinders);
             heads->setValue(p.heads);
+            sectors->setValue(p.sectors);
         }
         cylinders->setEnabled(custom);
         heads->setEnabled(custom);
+        sectors->setEnabled(custom);
     };
     QObject::connect(preset, &QComboBox::currentIndexChanged, &dialog, applyPreset);
     QObject::connect(cylinders, &QSpinBox::valueChanged, &dialog, updateSize);
     QObject::connect(heads, &QSpinBox::valueChanged, &dialog, updateSize);
+    QObject::connect(sectors, &QSpinBox::valueChanged, &dialog, updateSize);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     applyPreset();

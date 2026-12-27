@@ -2,14 +2,18 @@
 //
 //   fluxbox-headless --roms DIR [options] action...
 //
-// Options: --pc | --xt | --clone, --bios KEY, --ram KB, --mda | --cga, --drives N,
-//          --fda FILE, --fdb FILE, --protect, --hd0 FILE, --hd1 FILE
+// Options: --pc | --xt | --clone | --at | --286, --bios KEY, --mhz N, --ram KB,
+//          --mda | --cga | --ega, --drives N, --fda FILE, --fdb FILE, --protect,
+//          --drive-type 360|720|1200|1440 (both drives), --hd0 FILE, --hd1 FILE,
+//          --mouse 1|2, --serial 1|2 (nothing attached), --record 1|2=FILE, --cmos FILE
 // Actions, run in order:
 //   wait=SECONDS          emulate for that long
 //   until=TEXT[@SECONDS]  run until TEXT is on screen; fail after SECONDS (60)
 //   type=TEXT             type TEXT; \n is Enter, \e is Esc, \pN is F-key N (1-9)
 //   expect-ram=KB         check the BIOS's memory size word (0040:0013)
 //   expect-disks=N        check the BIOS's hard disk count (0040:0075)
+//   expect-post=HH         check the last value an AT BIOS wrote to port 80h
+//   mouse=DX,DY[,BUTTONS] move the serial mouse
 //   text                  print the text screen
 //   ppm=FILE              save the display as a PPM image
 //   fda=FILE              swap the disk in drive A
@@ -81,18 +85,25 @@ void typeText(fb::Machine &m, const std::string &text)
     }
 }
 
-void savePpm(const fb::Machine &m, const std::string &file, bool mono)
+void savePpm(const fb::Machine &m, const std::string &file, fb::VideoType type)
 {
     static const uint8_t rgbi[16][3] = {
         {0, 0, 0}, {0, 0, 170}, {0, 170, 0}, {0, 170, 170}, {170, 0, 0}, {170, 0, 170},
         {170, 85, 0}, {170, 170, 170}, {85, 85, 85}, {85, 85, 255}, {85, 255, 85},
         {85, 255, 255}, {255, 85, 85}, {255, 85, 255}, {255, 255, 85}, {255, 255, 255}};
     static const uint8_t green[3][3] = {{0, 0, 0}, {0, 170, 0}, {85, 255, 85}};
+    static const uint8_t level[4] = {0, 85, 170, 255};
     const fb::Frame &f = m.video().frame();
     std::ofstream out(file, std::ios::binary);
     out << "P6\n" << f.width << " " << f.height << "\n255\n";
-    for (uint8_t p : f.pixels)
-        out.write(reinterpret_cast<const char *>(mono ? green[p % 3] : rgbi[p & 15]), 3);
+    for (uint8_t p : f.pixels) {
+        uint8_t ega[3];
+        for (int c = 0; c < 3; ++c)
+            ega[c] = level[(p >> (2 - c) & 1) * 2 + (p >> (5 - c) & 1)];
+        out.write(reinterpret_cast<const char *>(type == fb::VideoType::Mda   ? green[p % 3]
+                                                 : type == fb::VideoType::Cga ? rgbi[p & 15]
+                                                                              : ega), 3);
+    }
 }
 
 } // namespace
@@ -100,7 +111,7 @@ void savePpm(const fb::Machine &m, const std::string &file, bool mono)
 int main(int argc, char **argv)
 {
     fb::MachineConfig config;
-    bool protect = false, drivesSet = false, biosSet = false;
+    bool protect = false, drivesSet = false, biosSet = false, ramSet = false;
     int i = 1;
     for (; i < argc && std::string(argv[i]).rfind("--", 0) == 0; ++i) {
         const std::string a = argv[i];
@@ -111,9 +122,27 @@ int main(int argc, char **argv)
         if (a == "--pc") config.machine = fb::MachineType::Pc5150;
         else if (a == "--xt") config.machine = fb::MachineType::Xt5160;
         else if (a == "--clone") config.machine = fb::MachineType::XtClone;
+        else if (a == "--at") config.machine = fb::MachineType::At5170;
+        else if (a == "--286") config.machine = fb::MachineType::Generic286;
+        else if (a == "--mhz") config.cpuMhz = std::atoi(value().c_str());
+        else if (a == "--ega") config.video = fb::VideoType::Ega;
+        else if (a == "--cmos") config.cmosFile = value();
+        else if (a == "--drive-type") {
+            const std::string kb = value();
+            for (fb::FloppyConfig &f : config.floppies)
+                f.type = kb == "360" ? fb::FloppyType::K360 : kb == "720" ? fb::FloppyType::K720
+                         : kb == "1440" ? fb::FloppyType::M1_44 : fb::FloppyType::M1_2;
+        }
+        else if (a == "--mouse" || a == "--serial" || a == "--record") {
+            const std::string v = value();
+            if (v[0] != '1' && v[0] != '2') fail(a + " needs port 1 or 2");
+            fb::SerialConfig &s = config.serial[size_t(v[0] - '1')];
+            s.type = a == "--mouse" ? fb::SerialType::Mouse : a == "--serial" ? fb::SerialType::Open : fb::SerialType::File;
+            if (v.size() > 2) s.file = v.substr(2);
+        }
         else if (a == "--mda") config.video = fb::VideoType::Mda;
         else if (a == "--cga") config.video = fb::VideoType::Cga;
-        else if (a == "--ram") config.ramKb = std::atoi(value().c_str());
+        else if (a == "--ram") { config.ramKb = std::atoi(value().c_str()); ramSet = true; }
         else if (a == "--drives") { config.floppyDrives = std::atoi(value().c_str()); drivesSet = true; }
         else if (a == "--protect") protect = true;
         else if (a == "--roms") config.romDirectory = value();
@@ -129,6 +158,7 @@ int main(int argc, char **argv)
         } else fail("unknown option " + a);
     }
     if (!biosSet) config.bios = fb::defaultBios(config.machine);
+    if (config.isAt() && !ramSet) config.ramKb = 640;
     if (!drivesSet && !config.floppies[1].image.empty()) config.floppyDrives = 2;
     for (fb::FloppyConfig &f : config.floppies) f.writeProtect = protect;
 
@@ -160,7 +190,7 @@ int main(int argc, char **argv)
             while (screenText(m).find(text) == std::string::npos) {
                 if (double(m.clock() - start) / fb::Machine::kClockHz > limit) {
                     std::printf("%s", screenText(m).c_str());
-                    std::printf("CS:IP %04X:%04X\n", m.cpu().sregs[fb::Cpu8088::CS], m.cpu().ip);
+                    std::printf("CS:IP %04X:%04X, POST code %02X\n", m.codeSegment(), m.instructionPointer(), m.postCode());
                     fail("FAILED: \"" + text + "\" did not appear");
                 }
                 runSeconds(m, 0.1);
@@ -174,10 +204,21 @@ int main(int argc, char **argv)
             if (got != std::atoi(arg.c_str()))
                 fail("FAILED: " + a + ", got " + std::to_string(got));
             std::printf("%s ok\n", a.c_str());
+        } else if (verb == "expect-post") {
+            if (m.postCode() != std::strtol(arg.c_str(), nullptr, 16)) {
+                char got[8];
+                std::snprintf(got, sizeof got, "%02X", m.postCode());
+                fail("FAILED: " + a + ", got " + got);
+            }
+            std::printf("%s ok\n", a.c_str());
+        } else if (verb == "mouse") {
+            int dx = 0, dy = 0, buttons = 0;
+            std::sscanf(arg.c_str(), "%d,%d,%d", &dx, &dy, &buttons);
+            m.moveMouse(dx, dy, buttons);
         } else if (verb == "text") {
             std::printf("%s", screenText(m).c_str());
         } else if (verb == "ppm") {
-            savePpm(m, arg, config.video == fb::VideoType::Mda);
+            savePpm(m, arg, config.video);
         } else if (verb == "fda") {
             std::string error;
             if (!m.insertFloppy(0, arg, protect, error)) fail(error);

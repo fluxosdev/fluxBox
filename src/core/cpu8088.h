@@ -16,6 +16,17 @@ public:
     virtual void memWrite(uint32_t addr, uint8_t value) = 0;
     virtual uint8_t ioRead(uint16_t port) = 0;
     virtual void ioWrite(uint16_t port, uint8_t value) = 0;
+    // Word cycles, which only 16-bit adapters see whole.
+    virtual uint16_t ioRead16(uint16_t port)
+    {
+        const uint8_t lo = ioRead(port);
+        return uint16_t(lo | ioRead(uint16_t(port + 1)) << 8);
+    }
+    virtual void ioWrite16(uint16_t port, uint16_t value)
+    {
+        ioWrite(port, uint8_t(value));
+        ioWrite(uint16_t(port + 1), uint8_t(value >> 8));
+    }
     virtual bool interruptPending() = 0;
     virtual uint8_t interruptAcknowledge() = 0;
 };

@@ -1,4 +1,4 @@
-// Shows the emulated monitor and captures the keyboard for the machine.
+// Shows the emulated monitor and captures the keyboard and mouse for the machine.
 #pragma once
 
 #include "core/config.h"
@@ -25,8 +25,15 @@ public:
 
     void releaseAllKeys();
 
+    // With a mouse on the machine, a click in the picture captures the host's.
+    void setMouseAttached(bool attached);
+    bool isMouseCaptured() const { return captured_; }
+    void setMouseCaptured(bool on);
+
 signals:
     void keyChanged(uint8_t scancode, bool pressed);
+    void mouseMoved(int dx, int dy, int buttons);  // bit 0 left, bit 1 right
+    void mouseCaptureChanged(bool captured);
     void fileDropped(const QString &path);
 
 protected:
@@ -35,16 +42,21 @@ protected:
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     void focusOutEvent(QFocusEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
     bool focusNextPrevChild(bool) override { return false; }  // Tab goes to the machine
 
 private:
     static quint32 keyIdentity(const QKeyEvent &event);
+    void sendMouse(const QMouseEvent &event);
 
     QImage image_;
     QList<QRgb> palette_;
     QString message_;
     QHash<quint32, uint8_t> down_;
     bool smooth_ = true;
+    bool mouseAttached_ = false, captured_ = false;
 };

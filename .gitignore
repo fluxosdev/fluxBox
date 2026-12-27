@@ -9,3 +9,6 @@ CMakeUserPresets.json
 *.img
 # GLaBIOS is GPL and ships with fluxBox.
 !/third_party/glabios/*.ROM
+
+# Atlas 286 is under the MIT licence and ships with fluxBox, too.
+!/third_party/atlas286/*.BIN

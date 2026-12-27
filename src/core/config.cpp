@@ -16,6 +16,11 @@ const std::vector<BiosInfo> &biosList()
         {BiosVersion::GlaPc, MachineType::Pc5150, "glabios-pc", "GLaBIOS 0.8.0 (open source)", 16, 640, 32, true},
         {BiosVersion::GlaXt, MachineType::Xt5160, "glabios-xt", "GLaBIOS 0.8.0 (open source)", 64, 640, 64, true},
         {BiosVersion::GlaClone, MachineType::XtClone, "glabios-clone", "GLaBIOS 0.8.0 (open source)", 64, 640, 64, true},
+        {BiosVersion::At1984Jan, MachineType::At5170, "at-1984-01-10", "01/10/84 (original)", 256, 8192, 0, true, 6, 10},
+        {BiosVersion::At1985Jun, MachineType::At5170, "at-1985-06-10", "06/10/85", 256, 8192, 0, true, 6, 6},
+        {BiosVersion::At1985Nov, MachineType::At5170, "at-1985-11-15", "11/15/85 (8 MHz model)", 256, 8192, 0, true, 8, 8},
+        {BiosVersion::AtlasAt, MachineType::At5170, "atlas-at", "Atlas 286 0.91 (open source)", 256, 8192, 0, true, 8},
+        {BiosVersion::Atlas286, MachineType::Generic286, "atlas-286", "Atlas 286 0.91 (open source)", 640, 8192, 0, true, 12},
     };
     return list;
 }
@@ -26,20 +31,37 @@ const BiosInfo &biosInfo(BiosVersion v)
     return *std::find_if(list.begin(), list.end(), [v](const BiosInfo &b) { return b.version == v; });
 }
 
+bool BiosInfo::fits(MachineType m) const
+{
+    return m == machine || (m == MachineType::Generic286 && machine == MachineType::At5170 && !isAtlas(version));
+}
+
+bool isAtlas(BiosVersion v) { return v == BiosVersion::AtlasAt || v == BiosVersion::Atlas286; }
+
+int MachineConfig::clockMhz() const { return cpuMhz ? cpuMhz : biosInfo(bios).mhz; }
+
 BiosVersion defaultBios(MachineType machine)
 {
     switch (machine) {
     case MachineType::Pc5150: return BiosVersion::Pc1981Oct;
     case MachineType::Xt5160: return BiosVersion::Xt1982Nov;
-    case MachineType::XtClone: break;
+    case MachineType::XtClone: return BiosVersion::GlaClone;
+    case MachineType::At5170: return BiosVersion::At1985Nov;
+    case MachineType::Generic286: break;
     }
-    return BiosVersion::GlaClone;
+    return BiosVersion::Atlas286;
 }
 
 std::vector<int> ramSizes(BiosVersion bios)
 {
     const BiosInfo &info = biosInfo(bios);
     std::vector<int> sizes;
+    if (info.mhz) {
+        for (int kb : {256, 512, 640, 1024, 2048, 3072, 4096, 8192})
+            if (kb >= info.minRamKb && kb <= info.maxRamKb)
+                sizes.push_back(kb);
+        return sizes;
+    }
     for (int kb = 16; kb < 64; kb += 16)  // the PC's 16 KB chip banks
         if (kb >= info.minRamKb)
             sizes.push_back(kb);
@@ -49,12 +71,23 @@ std::vector<int> ramSizes(BiosVersion bios)
     return sizes;
 }
 
+std::vector<int> cpuSpeeds(MachineType machine, int maxMhz)
+{
+    std::vector<int> speeds;
+    if (machine == MachineType::At5170)
+        speeds = {6, 8};
+    else if (machine == MachineType::Generic286)
+        speeds = {6, 8, 10, 12, 16, 20, 25};
+    std::erase_if(speeds, [maxMhz](int mhz) { return maxMhz && mhz > maxMhz; });
+    return speeds;
+}
+
 std::vector<ConfigIssue> validate(const MachineConfig &c)
 {
     std::vector<ConfigIssue> issues;
     const BiosInfo &bios = biosInfo(c.bios);
 
-    if (c.customBios.empty() && bios.machine != c.machine)
+    if (c.customBios.empty() && !bios.fits(c.machine))
         issues.push_back({true, "The selected BIOS belongs to another machine."});
 
     const std::vector<int> sizes = ramSizes(c.bios);
@@ -63,27 +96,57 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
                                 "With this BIOS it takes " + std::to_string(sizes.front()) + " to "
                                 + std::to_string(sizes.back()) + " KB."});
 
+    if (c.isAt()) {
+        const std::vector<int> speeds = cpuSpeeds(c.machine, c.customBios.empty() ? bios.maxMhz : 0);
+        if (std::find(speeds.begin(), speeds.end(), c.clockMhz()) == speeds.end())
+            issues.push_back({true, "The processor cannot run at " + std::to_string(c.clockMhz())
+                                        + " MHz: with this machine and BIOS it takes " + std::to_string(speeds.front())
+                                        + " to " + std::to_string(speeds.back()) + " MHz."});
+    }
+
     if (c.floppyDrives < 0 || c.floppyDrives > 2)
         issues.push_back({true, "The machine can have 0, 1 or 2 floppy drives."});
-    if (c.floppyDrives == 0 && c.machine != MachineType::Pc5150)
+    if (c.floppyDrives == 0 && (c.machine == MachineType::Xt5160 || c.machine == MachineType::XtClone))
         issues.push_back({true, "An XT needs at least one floppy drive: its power-on test "
                                 "always checks the diskette adapter."});
+    if (c.floppyDrives == 0 && c.isAt() && c.customBios.empty() && !isAtlas(c.bios))
+        issues.push_back({true, "IBM's AT BIOS needs at least one floppy drive. Atlas can start without."});
+    for (int i = 0; c.isAt() && c.customBios.empty() && i < std::min(c.floppyDrives, 2); ++i) {
+        const FloppyType type = c.floppies[size_t(i)].type;
+        const bool small = type == FloppyType::K720 || type == FloppyType::M1_44;
+        if ((c.bios == BiosVersion::At1984Jan && small)
+            || (c.bios == BiosVersion::At1985Jun && type == FloppyType::M1_44))
+            issues.push_back({false, std::string("This BIOS is older than ") + floppyTypeName(type)
+                                         + " drives. Choose the 11/15/85 BIOS or Atlas to use one."});
+    }
 
     for (size_t i = 0; i < c.hardDisks.size(); ++i) {
         const HardDiskConfig &d = c.hardDisks[i];
         if (d.image.empty())
             continue;
         const bool automatic = d.cylinders == 0 && d.heads == 0;
-        if (!automatic && (d.cylinders < 1 || d.cylinders > 1024 || d.heads < 1 || d.heads > 16))
-            issues.push_back({true, "Hard disk " + std::to_string(i + 1)
-                                        + ": geometry must be 1-1024 cylinders and 1-16 heads."});
+        const bool sectorsFit = c.isAt() ? d.sectors >= 0 && d.sectors <= 63 : d.sectors == 0 || d.sectors == 17;
+        if (!automatic && (d.cylinders < 1 || d.cylinders > 1024 || d.heads < 1 || d.heads > 16 || !sectorsFit))
+            issues.push_back({true, "Hard disk " + std::to_string(i + 1) + ": geometry must be 1-1024 cylinders, "
+                                        "1-16 heads and " + (c.isAt() ? "1-63" : "17") + " sectors per track."});
     }
     if (c.hardDisks[0].image.empty() && !c.hardDisks[1].image.empty())
-        issues.push_back({true, "Hard disk 2 needs a hard disk 1: the adapter's BIOS only looks "
+        issues.push_back({true, "Hard disk 2 needs a hard disk 1: the BIOS only looks "
                                 "for a second drive after finding the first."});
-    if (c.hasHardDisk() && c.customBios.empty() && !bios.adapterRoms)
-        issues.push_back({false, "The 1981 PC BIOS revisions do not initialise adapter ROMs, so the "
-                                 "hard disk will not be visible. Choose the 10/27/82 BIOS to use it."});
+    if (c.customBios.empty() && !bios.adapterRoms) {
+        if (c.hasHardDisk())
+            issues.push_back({false, "The 1981 PC BIOS revisions do not initialise adapter ROMs, so the "
+                                     "hard disk will not be visible. Choose the 10/27/82 BIOS to use it."});
+        if (c.video == VideoType::Ega)
+            issues.push_back({true, "The 1981 PC BIOS revisions do not initialise adapter ROMs, which the EGA "
+                                    "needs to show a picture. Choose the 10/27/82 BIOS to use it."});
+    }
+
+    if (c.serial[0].type == SerialType::Mouse && c.serial[1].type == SerialType::Mouse)
+        issues.push_back({true, "Only one serial port can have the mouse."});
+    for (size_t i = 0; i < c.serial.size(); ++i)
+        if (c.serial[i].type == SerialType::File && c.serial[i].file.empty())
+            issues.push_back({true, "COM" + std::to_string(i + 1) + ": choose the file to record to."});
     return issues;
 }
 

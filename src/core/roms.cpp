@@ -43,6 +43,19 @@ const KnownRom kKnownRoms[] = {
     {0x5b36e11f, 8192, "glabios-pc"},         // 0.8.0, 8P
     {0x7d32bbca, 8192, "glabios-xt"},         // 0.8.0, 8X
     {0xb48f95e9, 8192, "glabios-clone"},      // 0.8.0, 8T
+    {0xf6573f2a, 32768, "at-1984-01-10/even"},  // 6181028
+    {0x7075fbb2, 32768, "at-1984-01-10/odd"},   // 6181029
+    {0x99703aa9, 32768, "at-1985-06-10/even"},  // 6480090
+    {0x013ef44b, 32768, "at-1985-06-10/odd"},   // 6480091
+    {0x4995be7a, 32768, "at-1985-11-15/even"},  // 61X9266
+    {0xc32713e4, 32768, "at-1985-11-15/odd"},   // 61X9265
+    // A second release of the same date, with different contents: never mix the pairs.
+    {0xe9cc3761, 32768, "at-1985-11-15b/even"}, // 62X0820
+    {0xb5978ccb, 32768, "at-1985-11-15b/odd"},  // 62X0821
+    {0x2f2fbc40, 16384, "ega"},                 // 6277356
+    {0xdc146448, 16384, "ega-reversed"},        // the same chip, read backwards
+    {0x44fbe9d0, 65536, "atlas-at"},            // 0.91, IBM5170 build
+    {0xb2de9923, 65536, "atlas-286"},           // 0.91, PB686 build
 };
 
 bool readFile(const fs::path &path, Bytes &out)
@@ -103,7 +116,7 @@ void RomLibrary::scan(const fs::path &directory)
         if (!it->is_regular_file(fileEc))
             continue;
         const auto size = it->file_size(fileEc);
-        if (fileEc || (size != 4096 && size != 8192 && size != 32768))
+        if (fileEc || (size != 4096 && size != 8192 && size != 16384 && size != 32768 && size != 65536))
             continue;
         Bytes data;
         if (!readFile(it->path(), data) || data.size() != size)
@@ -170,6 +183,30 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
         // IBM's BASIC is optional here: GLaBIOS starts it if it is present.
         if (!placeBasic("basic-1.10"))
             placeBasic("basic-1.00");
+    } else if (isAtlas(config.bios)) {
+        if (const Bytes *rom = library.find(bios.key))
+            place(*rom, 0);
+        else
+            out.missing.push_back("Atlas 286 (the atlas286 folder that comes with fluxBox)");
+    } else if (config.isAt()) {
+        // Two chips, one for each half of the data bus.
+        const Bytes *even = nullptr, *odd = nullptr;
+        for (const char *variant : {"", "b"}) {
+            even = library.find(std::string(bios.key) + variant + "/even");
+            odd = library.find(std::string(bios.key) + variant + "/odd");
+            if (even && odd)
+                break;
+        }
+        if (even && odd) {
+            Bytes both(0x10000);
+            for (size_t i = 0; i < 0x8000; ++i) {
+                both[i * 2] = (*even)[i];
+                both[i * 2 + 1] = (*odd)[i];
+            }
+            place(both, 0);
+        } else {
+            out.missing.push_back(std::string("IBM PC/AT BIOS ") + bios.name + " (U27 and U47, a matching pair)");
+        }
     } else if (config.machine == MachineType::Pc5150) {
         if (const Bytes *rom = library.find(bios.key))
             place(*rom, 0xE000);
@@ -194,7 +231,20 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
             out.missing.push_back(std::string("IBM PC/XT BIOS ") + bios.name + " (U19)");
     }
 
-    if (const Bytes *font = library.find("font")) {
+    if (config.video == VideoType::Ega) {
+        const Bytes *rom = library.find("ega"), *reversed = library.find("ega-reversed");
+        if (!config.customVideoBios.empty()) {
+            if (!readFile(config.customVideoBios, out.video) || out.video.size() < 0x800 || out.video.size() > 0x8000)
+                out.missing.push_back("Custom EGA BIOS image (must exist and be 2 to 32 KB)");
+        } else if (rom) {
+            out.video = *rom;
+        } else if (reversed) {
+            out.video.assign(reversed->rbegin(), reversed->rend());
+        } else {
+            out.missing.push_back("IBM Enhanced Graphics Adapter BIOS (6277356)");
+        }
+        // The card draws text with the fonts in that ROM.
+    } else if (const Bytes *font = library.find("font")) {
         std::copy(font->begin(), font->end(), out.font.begin());
     } else if (out.ok()) {
         out.warnings.push_back("The IBM character ROM (5788005) was not found; using the BIOS's "
@@ -202,7 +252,7 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
         fontFromBios(out.system, out.font);
     }
 
-    if (config.hasHardDisk()) {
+    if (config.hasHardDisk() && !config.isAt()) {
         if (const Bytes *rom = library.find("fixed-disk"))
             out.fixedDisk = *rom;
         else

@@ -1,6 +1,7 @@
 # Everything here runs without IBM ROMs unless FLUXBOX_ROM_DIR is set.
 set(FLUXBOX_ROM_DIR "" CACHE PATH "Folder with IBM ROM images; enables the boot tests")
 set(FLUXBOX_CPU_VECTORS "" CACHE FILEPATH "Output of convert_vectors.py; enables the CPU vector test")
+set(FLUXBOX_286_VECTORS "" CACHE PATH "Folder with unpacked 80286 .MOO files from SingleStepTests; enables the 80286 vector test")
 
 add_executable(unit_tests unit_tests.cpp)
 target_link_libraries(unit_tests PRIVATE fluxbox-ui)
@@ -12,8 +13,27 @@ if(FLUXBOX_CPU_VECTORS)
     add_test(NAME cpu-vectors COMMAND cpu_vectors ${FLUXBOX_CPU_VECTORS})
 endif()
 
+add_executable(cpu286_vectors cpu286_vectors.cpp)
+target_link_libraries(cpu286_vectors PRIVATE fluxbox-core)
+if(FLUXBOX_286_VECTORS)
+    add_test(NAME cpu286-vectors COMMAND cpu286_vectors ${FLUXBOX_286_VECTORS})
+endif()
+
 add_executable(fluxbox-headless headless.cpp)
 target_link_libraries(fluxbox-headless PRIVATE fluxbox-core)
+
+# Atlas 286 is in the repository, too. Its power-on test exercises protected mode,
+# the A20 gate, the timers, the clock and the diskette controller.
+function(add_atlas_test name)
+    add_test(NAME atlas-${name} COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/atlas286 ${ARGN}
+        "until=CMOS settings valid@30" "until=16 cycles verified@30" "until=step test passed@30"
+        "until=No bootable disk@30")
+    set_tests_properties(atlas-${name} PROPERTIES TIMEOUT 120)
+endfunction()
+add_atlas_test(286-cga --286 --cga)
+add_atlas_test(286-fast --286 --mhz 25 --ram 4096 --mda --drives 2)
+add_atlas_test(at-256k --at --bios atlas-at --ram 256 --mda --mouse 1)
+add_atlas_test(at-2048k --at --bios atlas-at --ram 2048 --cga)
 
 # The floppy test boots its own disk (needs NASM). With GLaBIOS, which is in the
 # repository, it runs without any other ROM.
@@ -61,4 +81,12 @@ if(FLUXBOX_ROM_DIR)
     add_boot_test(xt-1982-11-08-max 640 --xt --mda --drives 2)
     add_boot_test(xt-1986-01-10 640 --xt --bios xt-1986-01-10 --cga)
     add_boot_test(xt-1986-05-09 512 --xt --bios xt-1986-05-09 --mda)
+    add_boot_test(xt-1982-11-08-ega 256 --xt --ega --mouse 1)
+    add_boot_test(pc-1982-10-27-ega 256 --pc --bios pc-1982-10-27 --ega --drives 0)
+    add_boot_test(at-1984-01-10-cga 256 --at --bios at-1984-01-10 --cga)
+    add_boot_test(at-1984-01-10-ega 512 --at --bios at-1984-01-10 --ega --drives 2)
+    add_boot_test(at-1985-06-10-mda 640 --at --bios at-1985-06-10 --mda)
+    add_boot_test(at-1985-11-15-cga 640 --at --cga)
+    add_boot_test(at-1985-11-15-ega 640 --at --ega --mouse 1 --serial 2)
+    add_boot_test(286-ibm-bios 640 --286 --bios at-1985-11-15 --cga)
 endif()

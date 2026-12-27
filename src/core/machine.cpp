@@ -1,35 +1,91 @@
 #include "machine.h"
 
+#include "ega.h"
+
 #include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <fstream>
 #include <utility>
 
 namespace fb {
 
 namespace {
+constexpr uint32_t kVideoRomBase = 0xC0000;
 constexpr uint32_t kFixedDiskRomBase = 0xC8000;
 constexpr uint32_t kSystemRomBase = 0xF0000;
+constexpr uint32_t kExtendedBase = 0x100000;
 constexpr size_t kDriveTable = 0x3FF;  // drive types in the 62X0822 ROM
 constexpr size_t kDriveEntry = 16;
+constexpr size_t kAtDriveTable = 0xE401;  // drive types in an AT BIOS, from type 1
+
 } // namespace
 
 Machine::Machine(const MachineConfig &config, SystemRoms roms)
     : config_(config),
       roms_(std::move(roms)),
+      at_(config.isAt()),
       ram_(size_t(config.ramKb) * 1024, 0),
+      baseBytes_(std::min(ram_.size(), size_t(640) * 1024)),
       cpu_(*this),
+      cpu286_(*this),
       fdc_(dma_),
       hdc_(dma_)
 {
     if (config_.video == VideoType::Mda)
         video_ = std::make_unique<Mda>(roms_.font);
-    else
+    else if (config_.video == VideoType::Cga)
         video_ = std::make_unique<Cga>(roms_.font);
+    else
+        video_ = std::make_unique<Ega>();
 
-    dma_.connect([this](uint32_t a) { return memRead(a); },
-                 [this](uint32_t a, uint8_t v) { memWrite(a, v); });
+    dma_.connect([this](uint32_t a) { return busRead(a); },
+                 [this](uint32_t a, uint8_t v) { busWrite(a, v); });
 
-    // System board DIP switches (a switch in the OFF position reads as 1).
-    const int videoBits = config_.video == VideoType::Mda ? 3 : 2;
+    if (at_) {
+        cpuHz_ = config_.clockMhz() * 1000000;
+        cpu286_.setWaitStates(1);
+        // 8-bit cycles take four extra clocks of an 8 MHz bus, 16-bit ones just one.
+        ioWait_ = std::max(4, config_.clockMhz() / 2);
+        fdc_.setHighDensity(true);
+        // Keyboard not locked, no manufacturing jumper, all planar memory fitted;
+        // the display switch says which IBM adapter is the primary one.
+        kbc_.setInputPort(config_.video == VideoType::Mda ? 0xF0 : 0xB0);
+        loadCmos();
+    } else {
+        setSwitches();
+    }
+
+    fdc_.setDriveCount(config_.floppyDrives);
+    for (int i = 0; i < config_.floppyDrives; ++i) {
+        const FloppyConfig &f = config_.floppies[size_t(i)];
+        fdc_.setDriveType(i, config_.floppyType(i));
+        std::string error;
+        if (!f.image.empty() && !insertFloppy(i, f.image, f.writeProtect, error))
+            diskErrors_.push_back(std::string("Floppy ") + char('A' + i) + ": " + error);
+    }
+    attachSerialPorts();
+    if (at_)
+        attachAtHardDisks();
+    else if (config_.hasHardDisk())
+        attachHardDisks();
+    reset();
+}
+
+Machine::~Machine()
+{
+    if (!at_ || config_.cmosFile.empty())
+        return;
+    std::ofstream out(config_.cmosFile, std::ios::binary);
+    for (int i = 0; i < CmosRtc::kSize; ++i)
+        out.put(char(cmos_.byte(i)));
+}
+
+// System board DIP switches (a switch in the OFF position reads as 1).
+void Machine::setSwitches()
+{
+    // An EGA has its own switches; the board's say that no IBM planar video exists.
+    const int videoBits = config_.video == VideoType::Mda ? 3 : config_.video == VideoType::Cga ? 2 : 0;
     const int driveBits = std::max(0, config_.floppyDrives - 1);
     if (config_.machine == MachineType::Pc5150) {
         const int planarKb = std::min(config_.ramKb, 64);
@@ -37,25 +93,102 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
         switches1_ = uint8_t((config_.floppyDrives ? 1 : 0) | (planarKb / 16 - 1) << 2
                              | videoBits << 4 | driveBits << 6);
         switches2_ = uint8_t(expansion);
-    } else {
-        // Planar memory: 64-256 KB on the first board, 256-640 KB on the 1986
-        // one. The BIOS finds anything beyond that by itself.
-        int bank = std::min(config_.ramKb, 256) / 64 - 1;
-        if (config_.customBios.empty() && config_.bios != BiosVersion::Xt1982Nov)
-            bank = config_.ramKb >= 640 ? 3 : config_.ramKb >= 576 ? 2 : config_.ramKb >= 512 ? 1 : 0;
-        switches1_ = uint8_t(0x01 | bank << 2 | videoBits << 4 | driveBits << 6);
+        return;
+    }
+    // Planar memory: 64-256 KB on the first board, 256-640 KB on the 1986
+    // one. The BIOS finds anything beyond that by itself.
+    int bank = std::min(config_.ramKb, 256) / 64 - 1;
+    if (config_.customBios.empty() && config_.bios != BiosVersion::Xt1982Nov)
+        bank = config_.ramKb >= 640 ? 3 : config_.ramKb >= 576 ? 2 : config_.ramKb >= 512 ? 1 : 0;
+    switches1_ = uint8_t(0x01 | bank << 2 | videoBits << 4 | driveBits << 6);
+}
+
+// The AT has no DIP switches: its setup program stores the configuration in the
+// CMOS memory. fluxBox knows the hardware, so it fills those fields in itself and
+// leaves the rest, such as a BIOS's own preferences, as they were.
+void Machine::loadCmos()
+{
+    if (!config_.cmosFile.empty()) {
+        std::ifstream in(config_.cmosFile, std::ios::binary);
+        std::array<char, CmosRtc::kSize> saved{};
+        if (in.read(saved.data(), saved.size()))
+            for (int i = 0; i < CmosRtc::kSize; ++i)
+                cmos_.setByte(i, uint8_t(saved[size_t(i)]));
     }
 
-    fdc_.setDriveCount(config_.floppyDrives);
-    for (int i = 0; i < config_.floppyDrives; ++i) {
-        const FloppyConfig &f = config_.floppies[size_t(i)];
-        std::string error;
-        if (!f.image.empty() && !insertFloppy(i, f.image, f.writeProtect, error))
-            diskErrors_.push_back(std::string("Floppy ") + char('A' + i) + ": " + error);
+    cmos_.setByte(0x0A, 0x26);  // clock running, 1024 Hz periodic rate
+    cmos_.setByte(0x0B, 0x02);  // 24-hour BCD time
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    if (const std::tm *t = std::localtime(&now)) {
+        cmos_.setTime(t->tm_year + 1900, t->tm_mon + 1, t->tm_mday, t->tm_wday + 1, t->tm_hour, t->tm_min,
+                      std::min(t->tm_sec, 59));
+        const int century = (t->tm_year + 1900) / 100;
+        cmos_.setByte(0x32, uint8_t(century / 10 << 4 | century % 10));
     }
-    if (config_.hasHardDisk())
-        attachHardDisks();
-    reset();
+    cmos_.setByte(0x0E, 0);  // no configuration errors
+    cmos_.setByte(0x0F, 0);  // a cold start, not a return from protected mode
+
+    auto driveCode = [this](int i) {
+        if (i >= config_.floppyDrives)
+            return 0;
+        switch (config_.floppyType(i)) {
+        case FloppyType::K360: return 1;
+        case FloppyType::K720: return 3;
+        case FloppyType::M1_44: return 4;
+        default: return 2;
+        }
+    };
+    cmos_.setByte(0x10, uint8_t(driveCode(0) << 4 | driveCode(1)));
+    const int display = config_.video == VideoType::Mda ? 0x30 : config_.video == VideoType::Cga ? 0x20 : 0;
+    const int drives = config_.floppyDrives ? 0x01 | (config_.floppyDrives - 1) << 6 : 0;
+    cmos_.setByte(0x14, uint8_t(display | drives));
+
+    const int baseKb = int(baseBytes_ / 1024), extendedKb = config_.ramKb - baseKb;
+    cmos_.setByte(0x15, uint8_t(baseKb));
+    cmos_.setByte(0x16, uint8_t(baseKb >> 8));
+    for (int at : {0x17, 0x30}) {
+        cmos_.setByte(at, uint8_t(extendedKb));
+        cmos_.setByte(at + 1, uint8_t(extendedKb >> 8));
+    }
+    // Set when the memory expansion option that ends at 640 KB is present.
+    cmos_.setByte(0x33, uint8_t((cmos_.byte(0x33) & 0x7F) | (baseKb > 512 ? 0x80 : 0)));
+    cmos_.updateChecksum();
+
+    // Atlas keeps its preferences at 38h-3Dh. Without a valid set it would load
+    // defaults over everything, including the drive types above.
+    if (!config_.customBios.empty() || !isAtlas(config_.bios))
+        return;
+    auto sum = [this] {
+        unsigned s = 0;
+        for (int i = 0x38; i <= 0x3D; ++i)
+            s += cmos_.byte(i);
+        return s;
+    };
+    if (cmos_.byte(0x38) != 0xA2 || sum() != unsigned(cmos_.byte(0x3E) << 8 | cmos_.byte(0x3F))) {
+        const uint8_t defaults[] = {0xA2, 0x01, 0, 0, 0, 0x41};  // boots from A:, then C:
+        for (int i = 0; i < 6; ++i)
+            cmos_.setByte(0x38 + i, defaults[i]);
+        cmos_.setByte(0x34, cmos_.byte(0x34) | 0x01);  // its board's turbo switch: fast
+        cmos_.setByte(0x3E, uint8_t(sum() >> 8));
+        cmos_.setByte(0x3F, uint8_t(sum()));
+    }
+}
+
+void Machine::attachSerialPorts()
+{
+    for (size_t i = 0; i < uart_.size(); ++i) {
+        const SerialConfig &s = config_.serial[i];
+        if (s.type == SerialType::Mouse) {
+            auto mouse = std::make_unique<SerialMouse>();
+            mouse_ = mouse.get();
+            uart_[i].attach(std::move(mouse));
+        } else if (s.type == SerialType::File) {
+            auto file = std::make_unique<SerialFile>(s.file);
+            if (!file->isOpen())
+                diskErrors_.push_back("COM" + std::to_string(i + 1) + ": the output file cannot be opened.");
+            uart_[i].attach(std::move(file));
+        }
+    }
 }
 
 void Machine::attachHardDisks()
@@ -73,7 +206,7 @@ void Machine::attachHardDisks()
         const HardDiskConfig &d = config_.hardDisks[i];
         if (d.image.empty())
             continue;
-        DiskGeometry g;
+        DiskGeometry g{0, 0, 17};
         if (d.cylinders && d.heads)
             g = {d.cylinders, d.heads, 17};
         std::string error;
@@ -124,32 +257,134 @@ void Machine::attachHardDisks()
     hdc_.setSwitches(uint8_t(0xF0 | type[0] << 2 | type[1]));
 }
 
+
+void Machine::attachAtHardDisks()
+{
+    Bytes &rom = roms_.system;
+    auto entry = [&rom](int type) { return &rom[kAtDriveTable + size_t(type - 1) * kDriveEntry]; };
+    auto shape = [&entry](int type) {
+        const uint8_t *e = entry(type);
+        return DiskGeometry{e[0] | e[1] << 8, e[2], e[14]};
+    };
+    // Atlas asks the drives themselves. Other AT BIOSes have a table of drive
+    // types at a fixed address, starting with the PC/XT's 10 MB drive.
+    const bool atlas = config_.customBios.empty() && isAtlas(config_.bios);
+    const bool table = !atlas && shape(1) == DiskGeometry{306, 4, 17};
+    std::array<int, HdcAta::kDrives> type{0, 0};
+    std::array<DiskGeometry, HdcAta::kDrives> custom{};
+
+    for (size_t i = 0; i < config_.hardDisks.size(); ++i) {
+        const HardDiskConfig &d = config_.hardDisks[i];
+        if (d.image.empty())
+            continue;
+        std::string error;
+        DiskGeometry wanted{d.cylinders, d.heads, d.sectors};
+        if (wanted.cylinders && wanted.heads && !wanted.sectors)
+            wanted.sectors = 17;
+        auto image = DiskImage::openHardDisk(d.image, wanted, error);
+        if (image && table && image->geometry().cylinders > 1024) {
+            error = "This BIOS only handles disks of up to 1024 cylinders. Atlas can use larger ones.";
+            image.reset();
+        }
+        if (!image) {
+            diskErrors_.push_back("Hard disk " + std::to_string(i + 1) + ": " + error);
+            continue;
+        }
+        const DiskGeometry g = image->geometry();
+        ata_.attach(int(i), std::move(image));
+        type[i] = 47;  // the user-defined type of later BIOSes
+        if (!table)
+            continue;
+        // Types above 14 came with the second BIOS; type 15 means "see elsewhere".
+        const int last = config_.customBios.empty() && config_.bios == BiosVersion::At1984Jan ? 14 : 47;
+        type[i] = 0;
+        for (int t = 1; t <= last && !type[i]; ++t) {
+            if (t != 15 && !shape(t).valid())
+                break;
+            if (t != 15 && shape(t) == g)
+                type[i] = t;
+        }
+        if (!type[i])
+            custom[i] = g;
+    }
+    // A drive the table lacks takes over the entry of an unused type.
+    for (size_t i = 0; i < custom.size(); ++i) {
+        if (!custom[i].valid())
+            continue;
+        int t = 14;
+        while (t == type[0] || t == type[1])
+            --t;
+        type[i] = t;
+        uint8_t *e = entry(t);
+        uint8_t before[2] = {}, after[2] = {};
+        auto sum = [e](uint8_t (&s)[2]) { for (size_t k = 0; k < kDriveEntry; ++k) s[k & 1] = uint8_t(s[k & 1] + e[k]); };
+        sum(before);
+        std::fill_n(e, kDriveEntry, uint8_t(0));
+        e[0] = e[12] = uint8_t(custom[i].cylinders);  // and the landing zone
+        e[1] = e[13] = uint8_t(custom[i].cylinders >> 8);
+        e[2] = uint8_t(custom[i].heads);
+        e[5] = e[6] = 0xFF;  // no write precompensation
+        e[8] = custom[i].heads > 8 ? 0x08 : 0;
+        e[14] = uint8_t(custom[i].sectors);
+        // Two reserved bytes keep the checksum of each ROM chip right.
+        sum(after);
+        for (size_t k = 0; k < 2; ++k)
+            e[10 + k] = uint8_t(before[k] - after[k]);
+    }
+
+    if (atlas)
+        return;
+    auto nibble = [](int t) { return t > 14 ? 15 : t; };
+    cmos_.setByte(0x12, uint8_t(nibble(type[0]) << 4 | nibble(type[1])));
+    cmos_.setByte(0x19, uint8_t(type[0] > 14 ? type[0] : 0));
+    cmos_.setByte(0x1A, uint8_t(type[1] > 14 ? type[1] : 0));
+    cmos_.updateChecksum();
+}
+
 void Machine::reset()
 {
     cpu_.reset();
+    cpu286_.reset();
     pic_.reset();
-    pit_.reset();
+    pic2_.reset();
+    pit_.reset(at_);
     dma_.reset();
+    dma2_.reset();
     keyboard_.reset();
+    kbc_.reset();
+    cmos_.reset();
     fdc_.reset();
     hdc_.reset();
+    ata_.reset();
+    for (Uart8250 &u : uart_)
+        u.reset();
     video_->reset();
     std::fill(ram_.begin(), ram_.end(), uint8_t(0));
+    pages_ = {};
     portB_ = 0;
     ppiControl_ = 0x9B;
     pitPhase_ = waitStates_ = 0;
-    timer1Out_ = false;
+    cpuPhase_ = 0;
+    timer1Out_ = refreshToggle_ = false;
     pit_.setGate(2, false);
 }
 
 bool Machine::insertFloppy(int drive, const std::filesystem::path &path, bool writeProtect,
                            std::string &error)
 {
-    auto image = DiskImage::openFloppy(path, writeProtect, error);
+    auto image = DiskImage::openFloppy(path, writeProtect, error, config_.floppyType(drive));
     if (!image)
         return false;
     fdc_.insert(drive, std::move(image));
     return true;
+}
+
+void Machine::key(uint8_t scancode, bool pressed)
+{
+    if (at_)
+        kbc_.keyEvent(scancode, pressed);
+    else
+        keyboard_.keyEvent(scancode, pressed);
 }
 
 // ---------------------------------------------------------------------------
@@ -160,11 +395,30 @@ void Machine::run(int64_t clocks)
 {
     const int64_t end = clock_ + clocks;
     while (clock_ < end) {
-        int elapsed = cpu_.step();
-        elapsed += std::exchange(waitStates_, 0) + dma_.takeStolenClocks();
+        int elapsed;
+        if (at_) {
+            cpuPhase_ += int64_t(cpu286_.step() + std::exchange(waitStates_, 0)) * kClockHz;
+            elapsed = int(cpuPhase_ / cpuHz_);
+            cpuPhase_ -= int64_t(elapsed) * cpuHz_;
+            elapsed += dma_.takeStolenClocks();
+            // Software leaves protected mode by resetting the processor, either
+            // through the keyboard controller or by making it shut down.
+            if (kbc_.takeCpuReset() || cpu286_.isShutdown())
+                cpu286_.reset();
+            if (elapsed == 0)
+                continue;
+        } else {
+            elapsed = cpu_.step() + std::exchange(waitStates_, 0) + dma_.takeStolenClocks();
+        }
         clock_ += elapsed;
         tickDevices(elapsed);
     }
+}
+
+// Holds the processor up for a number of bus clocks.
+void Machine::wait(int busClocks)
+{
+    waitStates_ += at_ ? int((int64_t(busClocks) * cpuHz_ + kClockHz / 2) / kClockHz) : busClocks;
 }
 
 void Machine::tickDevices(int clocks)
@@ -175,23 +429,61 @@ void Machine::tickDevices(int clocks)
         pit_.tick();
         speaker_.tick((portB_ & 0x02) && pit_.out(2));
         const bool out = pit_.out(1);
-        if (out && !timer1Out_)
-            dma_.refresh();
+        if (out && !timer1Out_) {
+            if (at_) {  // the board refreshes memory itself, and shows it in port 61h
+                refreshToggle_ = !refreshToggle_;
+                waitStates_ += 4;
+            } else {
+                dma_.refresh();
+            }
+        }
         timer1Out_ = out;
         pic_.setLine(0, pit_.out(0));
     }
-    keyboard_.tick(clocks);
+    if (at_) {
+        kbc_.tick(clocks);
+        cmos_.tick(clocks);
+        ata_.tick(clocks);
+    } else {
+        keyboard_.tick(clocks);
+        hdc_.tick(clocks);
+    }
     fdc_.tick(clocks);
-    hdc_.tick(clocks);
+    for (size_t i = 0; i < uart_.size(); ++i)
+        if (config_.serial[i].type != SerialType::None)
+            uart_[i].tick(clocks);
     video_->tick(clocks);
     updateIrqs();
 }
 
 void Machine::updateIrqs()
 {
-    pic_.setLine(1, keyboard_.irq());
-    pic_.setLine(5, hdc_.irq());
+    pic_.setLine(3, uart_[1].irq());
+    pic_.setLine(4, uart_[0].irq());
     pic_.setLine(6, fdc_.irq());
+    if (!at_) {
+        pic_.setLine(1, keyboard_.irq());
+        pic_.setLine(2, video_->irq());
+        pic_.setLine(5, hdc_.irq());
+        return;
+    }
+    pic_.setLine(1, kbc_.irq());
+    pic2_.setLine(0, cmos_.irq());
+    pic2_.setLine(1, video_->irq());  // IRQ 9 stands in for the PC's IRQ 2
+    pic2_.setLine(6, ata_.irq());
+    pic_.setLine(2, pic2_.pending());
+}
+
+uint8_t Machine::interruptAcknowledge()
+{
+    if (!at_ || pic_.pendingIrq() != 2)
+        return pic_.acknowledge();
+    pic_.acknowledge();
+    const uint8_t vector = pic2_.acknowledge();
+    // The slave drops its request during the acknowledge cycle.
+    pic_.setLine(2, false);
+    pic_.setLine(2, pic2_.pending());
+    return vector;
 }
 
 // ---------------------------------------------------------------------------
@@ -200,32 +492,62 @@ void Machine::updateIrqs()
 
 uint8_t Machine::peek(uint32_t addr) const
 {
-    if (addr < ram_.size())
+    if (addr < baseBytes_)
         return ram_[addr];
-    if (addr >= video_->memoryBase() && addr < video_->memoryBase() + 0x8000)
-        return video_->memRead(addr - video_->memoryBase());
+    if (addr >= 0xA0000 && addr < kVideoRomBase)
+        return video_->decodesMemory(addr) ? video_->memPeek(addr) : 0xFF;
+    if (addr >= kExtendedBase) {
+        const size_t at = addr - kExtendedBase + baseBytes_;
+        if (at < ram_.size())
+            return ram_[at];
+        // The ROM also shows at the top of the address space, where an 80286
+        // starts. That must work with the A20 line held low, too.
+        return (addr & 0xEF0000) == 0xEF0000 ? roms_.system[addr & 0xFFFF] : 0xFF;
+    }
     if (addr >= kSystemRomBase)
         return roms_.system[addr - kSystemRomBase];
+    if (addr >= kVideoRomBase && addr - kVideoRomBase < roms_.video.size())
+        return roms_.video[addr - kVideoRomBase];
     if (addr >= kFixedDiskRomBase && addr - kFixedDiskRomBase < roms_.fixedDisk.size())
         return roms_.fixedDisk[addr - kFixedDiskRomBase];
     return 0xFF;
 }
 
+uint8_t Machine::busRead(uint32_t addr)
+{
+    if (addr >= 0xA0000 && addr < kVideoRomBase) {
+        wait(video_->memoryWaitStates());
+        return video_->decodesMemory(addr) ? video_->memRead(addr) : 0xFF;
+    }
+    return peek(addr);
+}
+
+void Machine::busWrite(uint32_t addr, uint8_t value)
+{
+    if (addr < baseBytes_) {
+        ram_[addr] = value;
+    } else if (addr >= kExtendedBase) {
+        const size_t at = addr - kExtendedBase + baseBytes_;
+        if (at < ram_.size())
+            ram_[at] = value;
+    } else if (addr >= 0xA0000 && addr < kVideoRomBase && video_->decodesMemory(addr)) {
+        wait(video_->memoryWaitStates());
+        video_->memWrite(addr, value);
+    }
+}
+
 uint8_t Machine::memRead(uint32_t addr)
 {
-    if (addr >= 0xB0000 && addr < 0xC0000)
-        waitStates_ += video_->memoryWaitStates();
-    return peek(addr);
+    if (at_ && !kbc_.a20())
+        addr &= ~0x100000u;
+    return busRead(addr);
 }
 
 void Machine::memWrite(uint32_t addr, uint8_t value)
 {
-    if (addr < ram_.size()) {
-        ram_[addr] = value;
-    } else if (addr >= video_->memoryBase() && addr < video_->memoryBase() + 0x8000) {
-        waitStates_ += video_->memoryWaitStates();
-        video_->memWrite(addr - video_->memoryBase(), value);
-    }
+    if (at_ && !kbc_.a20())
+        addr &= ~0x100000u;
+    busWrite(addr, value);
 }
 
 // ---------------------------------------------------------------------------
@@ -264,62 +586,203 @@ void Machine::writePortB(uint8_t v)
     pic_.setLine(1, keyboard_.irq());
 }
 
-uint8_t Machine::ioRead(uint16_t port)
+
+uint8_t Machine::readXtBoard(uint16_t port)
 {
-    ++waitStates_;  // the system board stretches every I/O cycle by one clock
-    port &= 0x3FF;  // the PC decodes ten address lines
-    if (port < 0x100) {
-        switch (port >> 5) {
-        case 0: return dma_.read(port & 0x0F);
-        case 1: return pic_.read(port & 1);
-        case 2: return pit_.read(port & 3);
-        case 3:
-            switch (port & 3) {
-            case 0: return readPortA();
-            case 1: return portB_;
-            case 2: return readPortC();
-            default: return ppiControl_;
-            }
+    switch (port >> 5) {
+    case 0: return dma_.read(port & 0x0F);
+    case 1: return pic_.read(port & 1);
+    case 2: return pit_.read(port & 3);
+    case 3:
+        switch (port & 3) {
+        case 0: return readPortA();
+        case 1: return portB_;
+        case 2: return readPortC();
+        default: return ppiControl_;
         }
+    }
+    return 0xFF;
+}
+
+void Machine::writeXtBoard(uint16_t port, uint8_t v)
+{
+    switch (port >> 5) {
+    case 0: dma_.write(port & 0x0F, v); break;
+    case 1: pic_.write(port & 1, v); break;
+    case 2: pit_.write(port & 3, v); break;
+    case 3:
+        if ((port & 3) == 1)
+            writePortB(v);
+        else if ((port & 3) == 3)
+            ppiControl_ = v;
+        break;
+    case 4:  // DMA page registers; channels 0 and 1 share one
+        switch (port & 3) {
+        case 1: dma_.setPage(2, v & 0x0F); break;
+        case 2: dma_.setPage(3, v & 0x0F); break;
+        case 3: dma_.setPage(0, v & 0x0F); dma_.setPage(1, v & 0x0F); break;
+        }
+        break;
+    default: break;  // A0h: the NMI mask has nothing to gate without an 8087
+    }
+}
+
+uint8_t Machine::readAtBoard(uint16_t port)
+{
+    switch (port >> 4) {
+    case 0x0: case 0x1: return dma_.read(port & 0x0F);
+    case 0x2: case 0x3: return pic_.read(port & 1);
+    case 0x4: case 0x5: return pit_.read(port & 3);
+    case 0x6:
+        if (port & 1)
+            return uint8_t((portB_ & 0x0F) | (refreshToggle_ ? 0x10 : 0) | (pit_.out(2) ? 0x20 : 0));
+        return port & 4 ? kbc_.readStatus() : kbc_.readData();
+    case 0x7: return port & 1 ? cmos_.read() : 0xFF;
+    case 0x8: return pages_[port & 0x0F];
+    case 0xA: case 0xB: return pic2_.read(port & 1);
+    case 0xC: case 0xD: return dma2_.read(port >> 1 & 0x0F);
+    default: return 0xFF;
+    }
+}
+
+void Machine::writeAtBoard(uint16_t port, uint8_t v)
+{
+    switch (port >> 4) {
+    case 0x0: case 0x1: dma_.write(port & 0x0F, v); break;
+    case 0x2: case 0x3: pic_.write(port & 1, v); break;
+    case 0x4: case 0x5: pit_.write(port & 3, v); break;
+    case 0x6:
+        if (port & 1) {
+            portB_ = v & 0x0F;
+            pit_.setGate(2, v & 0x01);
+        } else if (port & 4) {
+            kbc_.writeCommand(v);
+        } else {
+            kbc_.writeData(v);
+        }
+        break;
+    case 0x7:
+        if (port & 1)
+            cmos_.write(v);
+        else
+            cmos_.select(v);
+        break;
+    case 0x8:
+        pages_[port & 0x0F] = v;
+        switch (port & 0x0F) {
+        case 0x7: dma_.setPage(0, v); break;
+        case 0x3: dma_.setPage(1, v); break;
+        case 0x1: dma_.setPage(2, v); break;
+        case 0x2: dma_.setPage(3, v); break;
+        }
+        break;
+    case 0xA: case 0xB: pic2_.write(port & 1, v); break;
+    case 0xC: case 0xD: dma2_.write(port >> 1 & 0x0F, v); break;
+    default: break;  // F0h-FFh belong to the 80287, which is not fitted
+    }
+}
+
+uint8_t Machine::readCard(uint16_t port)
+{
+    if (video_->decodes(port))
+        return video_->ioRead(port);
+    for (size_t i = 0; i < uart_.size(); ++i)
+        if (config_.serial[i].type != SerialType::None && (port & 0x3F8) == (i ? 0x2F8 : 0x3F8))
+            return uart_[i].read(port & 7);
+    if (at_) {
+        // One adapter holds both the diskette and the fixed disk controller.
+        if (port > 0x1F0 && port <= 0x1F7)
+            return ata_.read(port & 7);
+        if (port == 0x1F0)
+            return uint8_t(ata_.readData());
+        if (port == 0x3F6)
+            return ata_.alternateStatus();
+        if (port == 0x3F7)
+            return fdc_.read(7) | 0x7F;
+        if (port >= 0x3F0 && port <= 0x3F5)
+            return fdc_.read(port & 7);
         return 0xFF;
     }
-    uint8_t v = 0xFF;
-    if (video_->decodes(port))
-        v = video_->ioRead(port);
-    else if (port >= 0x3F0 && port <= 0x3F7 && config_.floppyDrives)
-        v = fdc_.read(port & 7);
+    if (port >= 0x3F0 && port <= 0x3F7 && config_.floppyDrives)
+        return fdc_.read(port & 7);
+    if (port >= 0x320 && port <= 0x323 && config_.hasHardDisk())
+        return hdc_.read(port & 3);
+    return 0xFF;
+}
+
+void Machine::writeCard(uint16_t port, uint8_t v)
+{
+    if (video_->decodes(port)) {
+        video_->ioWrite(port, v);
+        return;
+    }
+    for (size_t i = 0; i < uart_.size(); ++i)
+        if (config_.serial[i].type != SerialType::None && (port & 0x3F8) == (i ? 0x2F8 : 0x3F8)) {
+            uart_[i].write(port & 7, v);
+            return;
+        }
+    if (at_) {
+        if (port > 0x1F0 && port <= 0x1F7)
+            ata_.write(port & 7, v);
+        else if (port == 0x1F0)
+            ata_.writeData(v);
+        else if (port == 0x3F6)
+            ata_.writeControl(v);
+        else if (port >= 0x3F0 && port <= 0x3F7)
+            fdc_.write(port & 7, v);
+        return;
+    }
+    if (port >= 0x3F0 && port <= 0x3F7 && config_.floppyDrives)
+        fdc_.write(port & 7, v);
     else if (port >= 0x320 && port <= 0x323 && config_.hasHardDisk())
-        v = hdc_.read(port & 3);
+        hdc_.write(port & 3, v);
+}
+
+uint8_t Machine::ioRead(uint16_t port)
+{
+    waitStates_ += ioWait_;
+    port &= 0x3FF;  // cards decode ten address lines
+    uint8_t v;
+    if (port >= 0x100)
+        v = readCard(port);
+    else
+        v = at_ ? readAtBoard(port) : readXtBoard(port);
     updateIrqs();
     return v;
 }
 
 void Machine::ioWrite(uint16_t port, uint8_t v)
 {
-    ++waitStates_;
+    waitStates_ += ioWait_;
     port &= 0x3FF;
-    if (port < 0x100) {
-        switch (port >> 5) {
-        case 0: dma_.write(port & 0x0F, v); break;
-        case 1: pic_.write(port & 1, v); break;
-        case 2: pit_.write(port & 3, v); break;
-        case 3:
-            if ((port & 3) == 1)
-                writePortB(v);
-            else if ((port & 3) == 3)
-                ppiControl_ = v;
-            break;
-        case 4: dma_.writePage(port & 3, v); break;
-        default: break;  // A0h: the NMI mask has nothing to gate without an 8087
-        }
+    if (port >= 0x100)
+        writeCard(port, v);
+    else if (at_)
+        writeAtBoard(port, v);
+    else
+        writeXtBoard(port, v);
+    updateIrqs();
+}
+
+// The fixed disk's data register is the only 16-bit port.
+uint16_t Machine::ioRead16(uint16_t port)
+{
+    if (!at_ || (port & 0x3FF) != 0x1F0)
+        return CpuBus::ioRead16(port);
+    waitStates_ += ioWait_ / 4;
+    const uint16_t v = ata_.readData();
+    updateIrqs();
+    return v;
+}
+
+void Machine::ioWrite16(uint16_t port, uint16_t value)
+{
+    if (!at_ || (port & 0x3FF) != 0x1F0) {
+        CpuBus::ioWrite16(port, value);
         return;
     }
-    if (video_->decodes(port))
-        video_->ioWrite(port, v);
-    else if (port >= 0x3F0 && port <= 0x3F7 && config_.floppyDrives)
-        fdc_.write(port & 7, v);
-    else if (port >= 0x320 && port <= 0x323 && config_.hasHardDisk())
-        hdc_.write(port & 3, v);
+    waitStates_ += ioWait_ / 4;
+    ata_.writeData(value);
     updateIrqs();
 }
 

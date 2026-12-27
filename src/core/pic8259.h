@@ -1,4 +1,4 @@
-// Intel 8259A interrupt controller (single, edge-triggered as wired on the PC).
+// Intel 8259A interrupt controller (edge-triggered as wired on the PC).
 #pragma once
 
 #include <cstdint>
@@ -12,6 +12,8 @@ public:
     void setLine(int irq, bool level);
     bool pending() const { return highestPending() >= 0; }
     uint8_t acknowledge();
+    // The IRQ that acknowledge() would serve, so that a board can chain a slave.
+    int pendingIrq() const { return highestPending(); }
 
     uint8_t read(int a0) const;
     void write(int a0, uint8_t v);

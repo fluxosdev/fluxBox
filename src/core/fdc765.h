@@ -1,4 +1,5 @@
-// IBM 5.25" Diskette Drive Adapter: NEC uPD765 controller plus the DOR latch.
+// IBM Diskette Drive Adapter: NEC uPD765 controller plus the DOR latch, and on the
+// AT the data rate register and disk change line that high-density drives need.
 #pragma once
 
 #include "disk_image.h"
@@ -20,8 +21,19 @@ public:
 
     void reset();
     void setDriveCount(int n) { driveCount_ = n; }
-    void insert(int drive, std::unique_ptr<DiskImage> image) { drive_[drive].image = std::move(image); }
-    void eject(int drive) { drive_[drive].image.reset(); }
+    void setDriveType(int drive, FloppyType type) { drive_[drive].type = type; }
+    // The AT's adapter answers at 3F7h; the PC's always runs at 250 kbit/s.
+    void setHighDensity(bool on) { highDensity_ = on; }
+    void insert(int drive, std::unique_ptr<DiskImage> image)
+    {
+        drive_[drive].image = std::move(image);
+        drive_[drive].changed = true;
+    }
+    void eject(int drive)
+    {
+        drive_[drive].image.reset();
+        drive_[drive].changed = true;
+    }
     const DiskImage *image(int drive) const { return drive_[drive].image.get(); }
 
     void tick(int clocks);
@@ -43,8 +55,10 @@ private:
     // unconnected: the DOR alone decides which drive is on the cable.
     struct Drive {
         std::unique_ptr<DiskImage> image;
+        FloppyType type = FloppyType::DoubleDensity;
         int cylinder = 0;
         bool active = false;
+        bool changed = true;    // until the heads step with a disk in place
     };
     struct Unit {
         uint8_t pcn = 0;        // present cylinder number
@@ -64,6 +78,10 @@ private:
     void enterResult(std::initializer_list<uint8_t> bytes);
     void finishTransfer(uint8_t st0Code, uint8_t st1, uint8_t st2);
     bool driveReady() const;
+    bool rateMatches() const;
+    int mediaCylinder() const;
+    int64_t rotation() const;
+    int64_t clocksPerByte() const;
     int64_t clocksUntilSector(int sector) const;
     int64_t clocksUntilIndex() const;
     void startSector();
@@ -77,6 +95,8 @@ private:
     std::array<Drive, kDrives> drive_;
     std::array<Unit, kDrives> units_;
     int driveCount_ = 2;
+    bool highDensity_ = false;
+    uint8_t rate_ = 2;                   // 0 = 500, 1 = 300, 2 = 250 kbit/s
 
     uint8_t dor_ = 0;
     Phase phase_ = Phase::Command;

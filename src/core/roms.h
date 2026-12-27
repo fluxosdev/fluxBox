@@ -1,4 +1,4 @@
-// Finds IBM ROM images by content (CRC-32), whatever the files are called.
+// Finds ROM images by content (CRC-32), whatever the files are called.
 #pragma once
 
 #include "config.h"
@@ -32,6 +32,7 @@ struct SystemRoms {
     Bytes system;                 // 64 KB image of segment F000
     std::vector<bool> present;    // per 8 KB block of `system`
     Bytes fixedDisk;              // adapter ROM at C8000, empty if not fitted
+    Bytes video;                  // adapter ROM at C0000, for the EGA
     FontRom font{};
     std::vector<std::string> missing;   // required ROMs that were not found
     std::vector<std::string> warnings;  // optional ones

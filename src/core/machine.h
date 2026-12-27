@@ -1,16 +1,22 @@
-// The complete PC or PC/XT: system board, adapters and their wiring.
+// The complete PC, PC/XT or PC/AT: system board, adapters and their wiring.
 #pragma once
 
 #include "config.h"
+#include "cmos_rtc.h"
+#include "cpu286.h"
 #include "cpu8088.h"
 #include "dma8237.h"
 #include "fdc765.h"
+#include "hdc_ata.h"
 #include "hdc_xebec.h"
+#include "kbc8042.h"
 #include "keyboard.h"
 #include "pic8259.h"
 #include "pit8253.h"
 #include "roms.h"
+#include "serial_devices.h"
 #include "speaker.h"
+#include "uart8250.h"
 #include "video.h"
 
 #include <cstdint>
@@ -22,60 +28,95 @@ namespace fb {
 
 class Machine final : private CpuBus {
 public:
+    // Time is counted in clocks of the 4.77 MHz system bus on every machine; an
+    // AT's faster processor is converted to it.
     static constexpr int kClockHz = 4772727;
 
     // `roms` must satisfy ok(). Disk images named in the config are opened
     // here; ones that fail are left out and described in diskErrors().
     Machine(const MachineConfig &config, SystemRoms roms);
+    ~Machine();  // stores the CMOS memory
+    Machine(const Machine &) = delete;
+    Machine &operator=(const Machine &) = delete;
 
     void reset();                 // power cycle
-    void run(int64_t clocks);     // advance by at least this many CPU clocks
+    void run(int64_t clocks);     // advance by at least this many bus clocks
     int64_t clock() const { return clock_; }
 
-    void key(uint8_t scancode, bool pressed) { keyboard_.keyEvent(scancode, pressed); }
+    void key(uint8_t scancode, bool pressed);
+    // Relative motion of the serial mouse; button bit 0 is left, bit 1 right.
+    void moveMouse(int dx, int dy, int buttons) { if (mouse_) mouse_->move(dx, dy, buttons); }
+    bool hasMouse() const { return mouse_ != nullptr; }
 
     bool insertFloppy(int drive, const std::filesystem::path &image, bool writeProtect,
                       std::string &error);
     void ejectFloppy(int drive) { fdc_.eject(drive); }
     const DiskImage *floppy(int drive) const { return fdc_.image(drive); }
-    const DiskImage *hardDisk(int drive) const { return hdc_.image(drive); }
+    const DiskImage *hardDisk(int drive) const { return at_ ? ata_.image(drive) : hdc_.image(drive); }
+    // Disk images and serial output files that could not be opened.
     const std::vector<std::string> &diskErrors() const { return diskErrors_; }
 
     const VideoCard &video() const { return *video_; }
     std::vector<int16_t> takeAudio() { return speaker_.take(); }
     bool takeFloppyActivity(int drive) { return fdc_.takeActivity(drive); }
-    bool takeHardDiskActivity() { return hdc_.takeActivity(); }
+    bool takeHardDiskActivity() { return at_ ? ata_.takeActivity() : hdc_.takeActivity(); }
 
     uint8_t peek(uint32_t address) const;  // side-effect free
-    const Cpu8088 &cpu() const { return cpu_; }
+    uint16_t codeSegment() const { return at_ ? cpu286_.s.seg[Cpu286::CS].selector : cpu_.sregs[Cpu8088::CS]; }
+    uint16_t instructionPointer() const { return at_ ? cpu286_.s.ip : cpu_.ip; }
+    uint8_t postCode() const { return pages_[0]; }  // last value an AT BIOS wrote to port 80h
 
 private:
     uint8_t memRead(uint32_t addr) override;
     void memWrite(uint32_t addr, uint8_t value) override;
     uint8_t ioRead(uint16_t port) override;
     void ioWrite(uint16_t port, uint8_t value) override;
+    uint16_t ioRead16(uint16_t port) override;
+    void ioWrite16(uint16_t port, uint16_t value) override;
     bool interruptPending() override { return pic_.pending(); }
-    uint8_t interruptAcknowledge() override { return pic_.acknowledge(); }
+    uint8_t interruptAcknowledge() override;
 
+    // The bus itself, as DMA sees it: no A20 gate.
+    uint8_t busRead(uint32_t addr);
+    void busWrite(uint32_t addr, uint8_t value);
+    void attachSerialPorts();
     void attachHardDisks();
+    void attachAtHardDisks();
+    void loadCmos();
+    void setSwitches();
+    void wait(int busClocks);
     void tickDevices(int clocks);
     void updateIrqs();
     uint8_t readPortA() const;
     uint8_t readPortC() const;
     void writePortB(uint8_t v);
+    uint8_t readAtBoard(uint16_t port);
+    void writeAtBoard(uint16_t port, uint8_t v);
+    uint8_t readXtBoard(uint16_t port);
+    void writeXtBoard(uint16_t port, uint8_t v);
+    uint8_t readCard(uint16_t port);
+    void writeCard(uint16_t port, uint8_t v);
 
     MachineConfig config_;
     SystemRoms roms_;
-    std::vector<uint8_t> ram_;
+    const bool at_;               // an 80286 machine with the AT's board
+    std::vector<uint8_t> ram_;    // base memory, then extended memory
+    size_t baseBytes_ = 0;
 
     Cpu8088 cpu_;
-    Pic8259 pic_;
+    Cpu286 cpu286_;
+    Pic8259 pic_, pic2_;
     Pit8253 pit_;
-    Dma8237 dma_;
+    Dma8237 dma_, dma2_;
     Keyboard keyboard_;
+    Kbc8042 kbc_;
+    CmosRtc cmos_;
     Speaker speaker_;
     Fdc765 fdc_;
     HdcXebec hdc_;
+    HdcAta ata_;
+    std::array<Uart8250, 2> uart_;
+    SerialMouse *mouse_ = nullptr;  // owned by its serial port
     std::unique_ptr<VideoCard> video_;
     std::vector<std::string> diskErrors_;
 
@@ -83,8 +124,13 @@ private:
     uint8_t ppiControl_ = 0x9B;
     uint8_t switches1_ = 0, switches2_ = 0;
     bool timer1Out_ = false;
+    bool refreshToggle_ = false;
+    std::array<uint8_t, 16> pages_{};  // the AT's page registers, readable and all 8 bits
+    int cpuHz_ = kClockHz;
+    int64_t cpuPhase_ = 0;             // CPU clocks not yet converted, times kClockHz
     int pitPhase_ = 0;
-    int waitStates_ = 0;
+    int ioWait_ = 1;                   // CPU clocks the board adds to an I/O cycle
+    int waitStates_ = 0;               // in CPU clocks
     int64_t clock_ = 0;
 };
 

@@ -12,7 +12,7 @@ constexpr int64_t kCpuHz = 4772727;
 // Common beam handling
 // ---------------------------------------------------------------------------
 
-VideoCard::VideoCard(Window window, int64_t dotClockHz)
+CrtcCard::CrtcCard(Window window, int64_t dotClockHz)
     : window_(window), dotClock_(dotClockHz), raster_(size_t(kMaxWidth) * kMaxLines, 0)
 {
     frame_.width = window.width;
@@ -20,7 +20,7 @@ VideoCard::VideoCard(Window window, int64_t dotClockHz)
     frame_.pixels.assign(size_t(window.width) * size_t(window.height), 0);
 }
 
-void VideoCard::reset()
+void CrtcCard::reset()
 {
     crtc_.reset();
     std::fill(raster_.begin(), raster_.end(), uint8_t(0));
@@ -28,7 +28,7 @@ void VideoCard::reset()
     lastHsync_ = lastVsync_ = false;
 }
 
-void VideoCard::tick(int cpuClocks)
+void CrtcCard::tick(int cpuClocks)
 {
     phase_ += cpuClocks * dotClock_;
     int64_t charCost = characterDots() * kCpuHz;
@@ -61,7 +61,7 @@ void VideoCard::tick(int cpuClocks)
     }
 }
 
-void VideoCard::finishFrame()
+void CrtcCard::finishFrame()
 {
     for (int y = 0; y < window_.height; ++y)
         std::copy_n(&raster_[size_t(y + window_.y) * kMaxWidth + size_t(window_.x)], window_.width,
@@ -70,7 +70,7 @@ void VideoCard::finishFrame()
     ++frameCount_;
 }
 
-std::vector<std::vector<uint8_t>> VideoCard::readText(const uint8_t *vram, uint32_t mask,
+std::vector<std::vector<uint8_t>> CrtcCard::readText(const uint8_t *vram, uint32_t mask,
                                                       int columns) const
 {
     std::vector<std::vector<uint8_t>> rows(25);
@@ -85,11 +85,11 @@ std::vector<std::vector<uint8_t>> VideoCard::readText(const uint8_t *vram, uint3
 // MDA: 80x25 text, 9x14 characters, 16.257 MHz dot clock
 // ---------------------------------------------------------------------------
 
-Mda::Mda(const FontRom &font) : VideoCard({144, 20, 720, 350}, 16257000), font_(font) {}
+Mda::Mda(const FontRom &font) : CrtcCard({144, 20, 720, 350}, 16257000), font_(font) {}
 
 void Mda::reset()
 {
-    VideoCard::reset();
+    CrtcCard::reset();
     mode_ = 0;
     lptData_ = lptControl_ = 0;
 }
@@ -182,13 +182,13 @@ std::vector<std::vector<uint8_t>> Mda::textScreen() const
 // ---------------------------------------------------------------------------
 
 Cga::Cga(const FontRom &font)
-    : VideoCard({192 - 32, 38 - 20, 640 + 64, 200 + 40}, kCpuHz * 3), font_(font)
+    : CrtcCard({192 - 32, 38 - 20, 640 + 64, 200 + 40}, kCpuHz * 3), font_(font)
 {
 }
 
 void Cga::reset()
 {
-    VideoCard::reset();
+    CrtcCard::reset();
     mode_ = color_ = 0;
 }
 

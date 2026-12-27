@@ -1,6 +1,8 @@
 // Machine configuration. Plain data: loading and saving lives in the UI layer.
 #pragma once
 
+#include "disk_image.h"
+
 #include <array>
 #include <filesystem>
 #include <string>
@@ -8,8 +10,8 @@
 
 namespace fb {
 
-enum class MachineType { Pc5150, Xt5160, XtClone };  // a clone has the XT's hardware
-enum class VideoType { Mda, Cga };
+enum class MachineType { Pc5150, Xt5160, XtClone, At5170, Generic286 };  // clones share the IBM hardware
+enum class VideoType { Mda, Cga, Ega };
 
 enum class BiosVersion {
     Pc1981Apr,  // 04/24/81, 5150 rev 1
@@ -21,31 +23,56 @@ enum class BiosVersion {
     GlaPc,      // GLaBIOS, open source, shipped with fluxBox
     GlaXt,
     GlaClone,   // GLaBIOS for clone boards
+    At1984Jan,  // 01/10/84, 5170 at 6 MHz
+    At1985Jun,  // 06/10/85, 5170 at 6 MHz, adds 720 KB drives
+    At1985Nov,  // 11/15/85, 5170 at 8 MHz, adds 1.44 MB drives
+    AtlasAt,    // Atlas 286, open source, shipped with fluxBox: build for the 5170
+    Atlas286,   // Atlas 286 for 286 clone boards
 };
 
 struct FloppyConfig {
     std::filesystem::path image;
     bool writeProtect = false;
+    FloppyType type = FloppyType::M1_2;  // of the drive; only AT-class machines have a choice
 };
 
 struct HardDiskConfig {
     std::filesystem::path image;
     int cylinders = 0;  // 0 = detect from the image
     int heads = 0;
+    int sectors = 0;    // 0 = 17, the only choice outside AT-class machines
+};
+
+enum class SerialType { None, Open, Mouse, File };  // Open: a port with nothing plugged in
+
+struct SerialConfig {
+    SerialType type = SerialType::None;
+    std::filesystem::path file;  // receives what the machine sends, for SerialType::File
 };
 
 struct MachineConfig {
     MachineType machine = MachineType::Xt5160;
     BiosVersion bios = BiosVersion::Xt1982Nov;
     std::filesystem::path customBios;  // overrides `bios` when set
+    int cpuMhz = 0;                    // 0 = what the machine and BIOS were made for
     int ramKb = 256;
     VideoType video = VideoType::Cga;
+    std::filesystem::path customVideoBios;  // overrides IBM's EGA ROM when set
     int floppyDrives = 1;
     std::array<FloppyConfig, 2> floppies;
     std::array<HardDiskConfig, 2> hardDisks;
+    std::array<SerialConfig, 2> serial;     // COM1, COM2
     std::filesystem::path romDirectory;
+    std::filesystem::path cmosFile;         // keeps the AT's battery-backed memory; may be empty
 
     bool hasHardDisk() const { return !hardDisks[0].image.empty() || !hardDisks[1].image.empty(); }
+    bool isAt() const { return machine == MachineType::At5170 || machine == MachineType::Generic286; }
+    // An 80286's clock in MHz, with the default filled in.
+    int clockMhz() const;
+    FloppyType floppyType(int drive) const
+    {
+        return isAt() ? floppies[size_t(drive)].type : FloppyType::DoubleDensity;
+    }
 };
 
 struct BiosInfo {
@@ -55,15 +82,25 @@ struct BiosInfo {
     const char *name;
     int minRamKb, maxRamKb;
     int ramStepKb;
-    bool adapterRoms;  // initialises adapter ROMs, needed for hard disks
+    bool adapterRoms;  // initialises adapter ROMs, needed for hard disks and EGA
+    int mhz = 0;       // the clock an AT BIOS was made for
+    int maxMhz = 0;    // IBM's stop with an error on a faster processor; 0 = no limit
+
+    // IBM's AT BIOSes also run on a compatible 286 board.
+    bool fits(MachineType m) const;
 };
 
 const std::vector<BiosInfo> &biosList();
 const BiosInfo &biosInfo(BiosVersion v);
 BiosVersion defaultBios(MachineType machine);
+bool isAtlas(BiosVersion v);
 
-// RAM sizes the machine's switches and BIOS can represent.
+// RAM sizes the machine's switches and BIOS can represent. On an AT, sizes above
+// 640 KB are 640 KB of base memory plus the rest from 1 MB up.
 std::vector<int> ramSizes(BiosVersion bios);
+// Clock choices in MHz that the BIOS accepts; empty if the machine only comes in
+// one speed. `maxMhz` is BiosInfo::maxMhz, or 0 for a custom BIOS.
+std::vector<int> cpuSpeeds(MachineType machine, int maxMhz);
 
 struct ConfigIssue {
     bool fatal;

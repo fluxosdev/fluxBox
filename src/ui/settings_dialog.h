@@ -25,30 +25,39 @@ public:
 private:
     struct FloppyRow {
         QLineEdit *path;
+        QComboBox *type;
         QCheckBox *protect;
         QWidget *container;
     };
     struct HardDiskRow {
         QLineEdit *path;
-        QSpinBox *cylinders, *heads;
+        QSpinBox *cylinders, *heads, *sectors;
+    };
+    struct SerialRow {
+        QComboBox *device;
+        QLineEdit *file;
+        QWidget *fileRow;
     };
 
     QWidget *createSystemPage();
     QWidget *createDisksPage();
+    QWidget *createPortsPage();
     QWidget *createRomsPage();
     QWidget *pathRow(QLineEdit *edit, const QString &title, const QString &filter, bool folder = false,
-                     QWidget *extra = nullptr);
+                     QWidget *extra = nullptr, bool save = false);
     void fillBiosList(fb::BiosVersion preferred);
     void fillRamList(int preferredKb);
+    void fillCpuList(int preferredMhz);
     void refresh(bool rescanRoms = false);
 
     fb::MachineType machine() const;
     fb::BiosVersion bios() const;
 
-    QComboBox *machine_, *bios_, *ram_, *video_, *phosphor_, *speed_, *floppyCount_;
-    QLineEdit *customBios_, *romFolder_;
+    QComboBox *machine_, *bios_, *cpu_, *ram_, *video_, *phosphor_, *speed_, *floppyCount_;
+    QLineEdit *customBios_, *customVideoBios_, *romFolder_;
     std::array<FloppyRow, 2> floppies_;
     std::array<HardDiskRow, 2> hardDisks_;
+    std::array<SerialRow, 2> serial_;
     QLabel *romStatus_, *issues_;
     QDialogButtonBox *buttons_;
 };

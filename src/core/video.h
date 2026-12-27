@@ -1,5 +1,6 @@
-// IBM Monochrome Display Adapter and Color/Graphics Adapter, plus a simple
-// model of the attached monitor that assembles the beam into frames.
+// The interface every display adapter implements, and IBM's two 6845 cards: the
+// Monochrome Display Adapter and the Color/Graphics Adapter, plus a simple model
+// of the attached monitor that assembles the beam into frames.
 #pragma once
 
 #include "crtc6845.h"
@@ -12,7 +13,8 @@
 namespace fb {
 
 // One completed field. CGA pixels are RGBI values (0-15); MDA pixels are
-// intensity levels (0 off, 1 normal, 2 bright).
+// intensity levels (0 off, 1 normal, 2 bright); EGA pixels are the six colour
+// lines of the monitor cable (rgbRGB, 0-63).
 struct Frame {
     int width = 0;
     int height = 0;
@@ -25,17 +27,20 @@ class VideoCard {
 public:
     virtual ~VideoCard() = default;
 
-    virtual void reset();
-    void tick(int cpuClocks);
+    virtual void reset() = 0;
+    virtual void tick(int cpuClocks) = 0;  // in 4.77 MHz system clocks
 
-    virtual uint32_t memoryBase() const = 0;
-    virtual uint8_t memRead(uint32_t offset) const = 0;
-    virtual void memWrite(uint32_t offset, uint8_t v) = 0;
+    // Addresses are physical; only ones that decodesMemory() accepts are passed on.
+    virtual bool decodesMemory(uint32_t addr) const = 0;
+    virtual uint8_t memRead(uint32_t addr) = 0;
+    virtual uint8_t memPeek(uint32_t addr) const = 0;  // without side effects
+    virtual void memWrite(uint32_t addr, uint8_t v) = 0;
     virtual int memoryWaitStates() const { return 0; }
 
     virtual bool decodes(uint16_t port) const = 0;
     virtual uint8_t ioRead(uint16_t port) = 0;
     virtual void ioWrite(uint16_t port, uint8_t v) = 0;
+    virtual bool irq() const { return false; }
 
     // Plain-text rendition of the text screen; empty in graphics modes.
     virtual std::vector<std::vector<uint8_t>> textScreen() const = 0;
@@ -44,9 +49,21 @@ public:
     unsigned frameCount() const { return frameCount_; }
 
 protected:
+    Frame frame_;
+    unsigned frameCount_ = 0;
+};
+
+// An adapter built around the 6845.
+class CrtcCard : public VideoCard {
+public:
+    void reset() override;
+    void tick(int cpuClocks) override;
+    uint8_t memRead(uint32_t addr) override { return memPeek(addr); }
+
+protected:
     // Raster window visible on the monitor, relative to hsync/vsync start.
     struct Window { int x, y, width, height; };
-    VideoCard(Window window, int64_t dotClockHz);
+    CrtcCard(Window window, int64_t dotClockHz);
 
     // Draws the character the CRTC is presenting; returns its width in dots.
     virtual int renderCharacter(uint8_t *out) = 0;
@@ -71,17 +88,15 @@ private:
     int beamX_ = 0, beamY_ = 0;
     bool lastHsync_ = false, lastVsync_ = false;
     uint8_t lastDot_ = 0;
-    Frame frame_;
-    unsigned frameCount_ = 0;
 };
 
-class Mda final : public VideoCard {
+class Mda final : public CrtcCard {
 public:
     explicit Mda(const FontRom &font);
     void reset() override;
-    uint32_t memoryBase() const override { return 0xB0000; }
-    uint8_t memRead(uint32_t offset) const override { return vram_[offset & 0xFFF]; }
-    void memWrite(uint32_t offset, uint8_t v) override { vram_[offset & 0xFFF] = v; }
+    bool decodesMemory(uint32_t addr) const override { return (addr & 0xF8000) == 0xB0000; }
+    uint8_t memPeek(uint32_t addr) const override { return vram_[addr & 0xFFF]; }
+    void memWrite(uint32_t addr, uint8_t v) override { vram_[addr & 0xFFF] = v; }
     bool decodes(uint16_t port) const override { return port >= 0x3B0 && port <= 0x3BF; }
     uint8_t ioRead(uint16_t port) override;
     void ioWrite(uint16_t port, uint8_t v) override;
@@ -99,13 +114,13 @@ private:
     uint8_t lptData_ = 0, lptControl_ = 0;  // the card's printer port
 };
 
-class Cga final : public VideoCard {
+class Cga final : public CrtcCard {
 public:
     explicit Cga(const FontRom &font);
     void reset() override;
-    uint32_t memoryBase() const override { return 0xB8000; }
-    uint8_t memRead(uint32_t offset) const override { return vram_[offset & 0x3FFF]; }
-    void memWrite(uint32_t offset, uint8_t v) override { vram_[offset & 0x3FFF] = v; }
+    bool decodesMemory(uint32_t addr) const override { return (addr & 0xF8000) == 0xB8000; }
+    uint8_t memPeek(uint32_t addr) const override { return vram_[addr & 0x3FFF]; }
+    void memWrite(uint32_t addr, uint8_t v) override { vram_[addr & 0x3FFF] = v; }
     int memoryWaitStates() const override { return 4; }
     bool decodes(uint16_t port) const override { return port >= 0x3D0 && port <= 0x3DF; }
     uint8_t ioRead(uint16_t port) override;
