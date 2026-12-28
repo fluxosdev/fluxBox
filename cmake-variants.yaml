@@ -1,6 +1,8 @@
 # Build types offered by the CMake Tools extension of VS Code, which would otherwise
 # start with Debug. On the command line CMakeLists.txt makes Release the default.
-buildType:
+# Not called buildType, the name in the extension's own list: it remembers the last choice by
+# name, and an old "debug" from before this file existed would win over the default.
+configuration:
   default: release
   description: Build type
   choices:
