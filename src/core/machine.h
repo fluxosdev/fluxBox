@@ -41,6 +41,8 @@ public:
     Machine(const Machine &) = delete;
     Machine &operator=(const Machine &) = delete;
 
+    // Where the CMOS memory will be stored from now on.
+    void setCmosFile(const std::filesystem::path &file) { config_.cmosFile = file; }
     void reset();                 // power cycle
     void run(int64_t clocks);     // advance by at least this many bus clocks
     int64_t clock() const { return clock_; }

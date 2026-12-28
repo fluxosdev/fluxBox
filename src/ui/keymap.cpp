@@ -16,7 +16,8 @@ uint8_t fromQtKey(const QKeyEvent &event)
         {Qt::Key_Return, 0x1C}, {Qt::Key_Enter, 0x1C}, {Qt::Key_Control, 0x1D}, {Qt::Key_Shift, 0x2A},
         {Qt::Key_Print, 0x37}, {Qt::Key_Alt, 0x38}, {Qt::Key_AltGr, 0x38}, {Qt::Key_Space, 0x39},
         {Qt::Key_CapsLock, 0x3A}, {Qt::Key_NumLock, 0x45}, {Qt::Key_ScrollLock, 0x46},
-        {Qt::Key_Pause, 0x45}, {Qt::Key_Home, 0x47}, {Qt::Key_Up, 0x48}, {Qt::Key_PageUp, 0x49},
+        {Qt::Key_Pause, 0x45}, {Qt::Key_Cancel, 0x46},  // Ctrl+Pause, which is Break: Ctrl+Scroll Lock on the XT
+        {Qt::Key_Home, 0x47}, {Qt::Key_Up, 0x48}, {Qt::Key_PageUp, 0x49},
         {Qt::Key_Left, 0x4B}, {Qt::Key_Clear, 0x4C}, {Qt::Key_Right, 0x4D}, {Qt::Key_End, 0x4F},
         {Qt::Key_Down, 0x50}, {Qt::Key_PageDown, 0x51}, {Qt::Key_Insert, 0x52}, {Qt::Key_Delete, 0x53},
     };

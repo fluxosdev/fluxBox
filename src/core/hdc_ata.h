@@ -28,7 +28,7 @@ public:
     void write(int reg, uint8_t v);
     uint16_t readData();                // 1F0h
     void writeData(uint16_t v);
-    uint8_t alternateStatus() const { return selected() ? status_ : 0; }  // 3F6h
+    uint8_t alternateStatus() const { return status(); }  // 3F6h
     void writeControl(uint8_t v);
 
     bool takeActivity() { const bool a = active_; active_ = false; return a; }
@@ -48,6 +48,10 @@ private:
     Drive &drive() { return drive_[size_t(driveHead_ >> 4 & 1)]; }
     const Drive &drive() const { return drive_[size_t(driveHead_ >> 4 & 1)]; }
     const DiskImage *selected() const { return drive().image.get(); }
+    // Programs can select the other drive in the middle of a transfer. Until they come
+    // back, it stands still, so this is always true while a command is busy.
+    bool commanded() const { return (driveHead_ >> 4 & 1) == unit_; }
+    uint8_t status() const;
     void softReset();
     void beginCommand(uint8_t v);
     void busyDone();
@@ -64,6 +68,7 @@ private:
     uint8_t status_ = Ready | SeekDone, error_ = 1, control_ = 0;
     uint8_t features_ = 0, count_ = 1, sector_ = 1, cylinderLow_ = 0, cylinderHigh_ = 0, driveHead_ = 0xA0;
     uint8_t command_ = 0;
+    int unit_ = 0;                      // the drive that got the command
     int left_ = 0;                      // sectors still to transfer
     int block_ = 1;                     // sectors in the current data block
     Transfer transfer_ = Transfer::None;

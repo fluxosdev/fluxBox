@@ -13,8 +13,7 @@ void SerialMouse::setLines(bool dtr, bool rts)
         identifyDelay_ = 0;
     if (on != powered_) {
         queue_.clear();
-        dx_ = dy_ = 0;
-        sentButtons_ = buttons_;
+        pending_.clear();
     }
     powered_ = on;
 }
@@ -31,17 +30,23 @@ int SerialMouse::quietClocks(bool listening) const
 {
     if (identifyDelay_ > 0)
         return quietFor(identifyDelay_);
-    const bool ready = powered_ && (!queue_.empty() || dx_ || dy_ || buttons_ != sentButtons_);
+    const bool ready = powered_ && (!queue_.empty() || !pending_.empty());
     return listening && ready ? 0 : kQuiet;
 }
 
 void SerialMouse::move(int dx, int dy, int buttons)
 {
+    const bool changed = (buttons & 3) != buttons_;
     buttons_ = buttons & 3;
-    if (!powered_)
+    if (!powered_ || (!changed && !dx && !dy))
         return;
-    dx_ = std::clamp(dx_ + dx, -2000, 2000);
-    dy_ = std::clamp(dy_ + dy, -2000, 2000);
+    // If the program does not listen for long, only the last state counts.
+    if (pending_.empty() || (changed && pending_.size() < kMaxPending))
+        pending_.push_back({});
+    Motion &m = pending_.back();
+    m.dx = std::clamp(m.dx + dx, -2000, 2000);
+    m.dy = std::clamp(m.dy + dy, -2000, 2000);
+    m.buttons = buttons_;
 }
 
 bool SerialMouse::send(uint8_t &v)
@@ -49,15 +54,17 @@ bool SerialMouse::send(uint8_t &v)
     if (!powered_ || identifyDelay_ > 0)
         return false;
     if (queue_.empty()) {
-        if (!dx_ && !dy_ && buttons_ == sentButtons_)
+        if (pending_.empty())
             return false;
-        const int x = std::clamp(dx_, -127, 127), y = std::clamp(dy_, -127, 127);
-        dx_ -= x;
-        dy_ -= y;
-        sentButtons_ = buttons_;
-        queue_.push_back(uint8_t(0x40 | (buttons_ & 1) << 5 | (buttons_ & 2) << 3 | (y & 0xC0) >> 4 | (x & 0xC0) >> 6));
+        Motion &m = pending_.front();
+        const int x = std::clamp(m.dx, -127, 127), y = std::clamp(m.dy, -127, 127);
+        m.dx -= x;
+        m.dy -= y;
+        queue_.push_back(uint8_t(0x40 | (m.buttons & 1) << 5 | (m.buttons & 2) << 3 | (y & 0xC0) >> 4 | (x & 0xC0) >> 6));
         queue_.push_back(uint8_t(x & 0x3F));
         queue_.push_back(uint8_t(y & 0x3F));
+        if (!m.dx && !m.dy)
+            pending_.pop_front();
     }
     v = queue_.front();
     queue_.pop_front();

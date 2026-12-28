@@ -22,9 +22,16 @@ public:
     uint8_t lines() const override { return powered_ ? 0x30 : 0; }
 
 private:
+    // Motion with the same buttons down. A click is often over before the packet
+    // on the line is, so every change of the buttons waits for its turn.
+    struct Motion {
+        int dx = 0, dy = 0, buttons = 0;
+    };
+    static constexpr size_t kMaxPending = 16;
+
     bool powered_ = false;
-    int identifyDelay_ = 0;
-    int dx_ = 0, dy_ = 0, buttons_ = 0, sentButtons_ = 0;
+    int identifyDelay_ = 0, buttons_ = 0;
+    std::deque<Motion> pending_;
     std::deque<uint8_t> queue_;
 };
 

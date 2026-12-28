@@ -59,6 +59,7 @@ private:
     QComboBox *machine_, *bios_, *cpu_, *ram_, *video_, *phosphor_, *speed_, *floppyCount_;
     QCheckBox *fpu_, *recompiler_;
     QLineEdit *customBios_, *customVideoBios_, *romFolder_;
+    std::filesystem::path searchedFolder_;  // the ROM folder without what is still being typed
     std::array<FloppyRow, 2> floppies_;
     std::array<HardDiskRow, 2> hardDisks_;
     std::array<SerialRow, 2> serial_;

@@ -96,6 +96,7 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
         setPath(serial_[i].file, m.serial[i].file);
     }
     setPath(romFolder_, m.romDirectory);
+    searchedFolder_ = pathOf(romFolder_);
 
     connect(machine_, &QComboBox::currentIndexChanged, this, [this] {
         fillBiosList(fb::defaultBios(machine()));
@@ -118,9 +119,17 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
     for (QComboBox *box : {cpu_, ram_, video_, floppyCount_, floppies_[0].type, floppies_[1].type, serial_[0].device,
                           serial_[1].device})
         connect(box, &QComboBox::currentIndexChanged, this, [this] { refresh(); });
-    for (QLineEdit *edit : {customVideoBios_, romFolder_, hardDisks_[0].path, hardDisks_[1].path, serial_[0].file,
+    for (QLineEdit *edit : {customVideoBios_, hardDisks_[0].path, hardDisks_[1].path, serial_[0].file,
                             serial_[1].file})
         connect(edit, &QLineEdit::textChanged, this, [this] { refresh(); });
+    // Searching a folder can take seconds, and on the way to C:\ROMs there is all of C:.
+    connect(romFolder_, &QLineEdit::editingFinished, this, [this] {
+        const std::filesystem::path folder = pathOf(romFolder_);
+        if (folder == searchedFolder_)
+            return;
+        searchedFolder_ = folder;
+        refresh();
+    });
     connect(customBios_, &QLineEdit::textChanged, this, [this] {
         fillCpuList(cpu_->currentData().toInt());  // a custom BIOS has no known limits
         refresh();
@@ -144,6 +153,7 @@ void SettingsDialog::setChosenPath(QLineEdit *edit, const QString &file)
         return;
     edit->setText(text);
     emit edit->textEdited(text);
+    emit edit->editingFinished();
 }
 
 QWidget *SettingsDialog::pathRow(QLineEdit *edit, const QString &title, const QString &filter,
@@ -357,7 +367,10 @@ QWidget *SettingsDialog::createRomsPage()
     romStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(romStatus_);
     layout->addStretch();
-    connect(rescan, &QPushButton::clicked, this, [this] { refresh(true); });
+    connect(rescan, &QPushButton::clicked, this, [this] {
+        searchedFolder_ = pathOf(romFolder_);
+        refresh(true);
+    });
     return page;
 }
 
@@ -438,7 +451,8 @@ EmulatorConfig SettingsDialog::config() const
 
 void SettingsDialog::refresh(bool rescanRoms)
 {
-    const fb::MachineConfig m = config().machine;
+    fb::MachineConfig m = config().machine;
+    m.romDirectory = searchedFolder_;
     phosphor_->setEnabled(m.video == fb::VideoType::Mda);
     fpu_->setText(tr("Intel %1 math coprocessor").arg(m.fpuName()));
     recompiler_->setEnabled(m.is386() && fb::Cpu386::canRecompile());

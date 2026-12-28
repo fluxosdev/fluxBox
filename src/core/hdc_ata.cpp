@@ -70,6 +70,14 @@ void HdcAta::writeControl(uint8_t v)
     }
 }
 
+uint8_t HdcAta::status() const
+{
+    if (!selected())
+        return 0;
+    // The other drive has nothing to do with a block that is being transferred.
+    return transfer_ != Transfer::None && !commanded() ? Ready | SeekDone : status_;
+}
+
 uint8_t HdcAta::read(int reg)
 {
     // The registers are on the adapter and answer without a drive, which is how
@@ -81,7 +89,7 @@ uint8_t HdcAta::read(int reg)
     case 4: return cylinderLow_;
     case 5: return cylinderHigh_;
     case 6: return driveHead_;
-    case 7: irq_ = false; return selected() ? status_ : 0;
+    case 7: irq_ = false; return status();
     }
     return 0xFF;
 }
@@ -147,12 +155,13 @@ void HdcAta::beginCommand(uint8_t v)
 {
     irq_ = false;
     error_ = 0;
-    transfer_ = Transfer::None;
     if (v == Diagnose)
         driveHead_ = 0xA0;
     Drive &d = drive();
     if (!d.image)
         return;
+    transfer_ = Transfer::None;
+    unit_ = driveHead_ >> 4 & 1;
     // The low bits of these are step rates and retry options.
     command_ = (v & 0xF0) == Recalibrate || (v & 0xF0) == Seek ? uint8_t(v & 0xF0)
                : (v >= Read && v < Read + 4) || (v >= Write && v < Write + 4) || (v & 0xFE) == Verify
@@ -364,7 +373,7 @@ void HdcAta::busyDone()
 
 uint16_t HdcAta::readData()
 {
-    if (transfer_ != Transfer::In || !(status_ & DataRequest))
+    if (transfer_ != Transfer::In || !(status_ & DataRequest) || !commanded())
         return 0xFFFF;
     const uint16_t v = uint16_t(buffer_[size_t(pos_)] | buffer_[size_t(pos_) + 1] << 8);
     pos_ += pos_ >= kSectorSize && command_ == (Read | kLong) ? 1 : 2;  // ECC comes a byte at a time
@@ -382,7 +391,7 @@ uint16_t HdcAta::readData()
 
 void HdcAta::writeData(uint16_t v)
 {
-    if (transfer_ != Transfer::Out || !(status_ & DataRequest))
+    if (transfer_ != Transfer::Out || !(status_ & DataRequest) || !commanded())
         return;
     buffer_[size_t(pos_)] = uint8_t(v);
     buffer_[size_t(pos_) + 1] = uint8_t(v >> 8);

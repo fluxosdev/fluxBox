@@ -48,11 +48,16 @@ private:
     void reset();
     void sendCtrlAltDel();
     void pasteText();
+    void typeNext();
     void setSpeed(int percent);
 
+    // The machine that the window shows: the running one, or else the configured one.
+    const fb::MachineConfig &shownMachine() const { return thread_ ? running_ : config_.machine; }
+    std::filesystem::path cmosFile() const;
     void insertFloppy(int drive);
-    void insertFloppyImage(int drive, const QString &file);
+    bool insertFloppyImage(int drive, const QString &file, bool writeProtect);
     void ejectFloppy(int drive);
+    void setFloppy(int drive, const std::filesystem::path &image, bool writeProtect);
     void setWriteProtect(int drive, bool on);
     void saveScreenshot();
     void setFullScreen(bool on);
@@ -62,8 +67,9 @@ private:
     EmulatorConfig config_;
     QString configFile_;
     bool modified_ = false;
-    // Adapter in the running machine; config_ may already name another one.
-    fb::VideoType runningVideo_ = fb::VideoType::Cga;
+    // The running machine and the disks in its drives; config_ may already describe
+    // what it will be after the next power-on.
+    fb::MachineConfig running_;
 
     ScreenWidget *screen_;
     std::unique_ptr<AudioOutput> audio_;
@@ -77,4 +83,6 @@ private:
     QAction *eject_[2], *protect_[2];
     QLabel *machineLabel_, *speedLabel_, *lights_[3];
     QTimer *lightTimer_;
+    QTimer *typingTimer_;
+    QByteArray typing_;  // clipboard text still to be typed
 };

@@ -5,7 +5,6 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
-#include <QFile>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QLabel>
@@ -23,13 +22,8 @@ QString saveNewImage(QWidget *parent, const QString &title, const fb::DiskGeomet
     const QString file = QFileDialog::getSaveFileName(parent, title, {}, QObject::tr("Disk images (*.img)"));
     if (file.isEmpty())
         return {};
-    if (QFile::exists(file) && !QFile::remove(file)) {
-        QMessageBox::warning(parent, title, QObject::tr("The existing file cannot be replaced. "
-                                                        "It may be in use by the running machine."));
-        return {};
-    }
     std::string error;
-    if (!fb::DiskImage::create(toPath(file), geometry, error)) {
+    if (!fb::DiskImage::replace(toPath(file), geometry, error)) {
         QMessageBox::warning(parent, title, QString::fromStdString(error));
         return {};
     }

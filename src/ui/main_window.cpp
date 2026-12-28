@@ -31,6 +31,12 @@ constexpr int kMaxRecent = 8;
 QString configFilter() { return MainWindow::tr("fluxBox configurations (*.fluxbox);;All files (*)"); }
 QString diskFilter() { return MainWindow::tr("Disk images (*.img *.ima *.dsk);;All files (*)"); }
 
+// Whether `next` has another drive in this place, or none.
+bool driveChanges(const fb::MachineConfig &now, const fb::MachineConfig &next, int drive)
+{
+    return drive >= next.floppyDrives || now.floppyType(drive) != next.floppyType(drive);
+}
+
 } // namespace
 
 MainWindow::MainWindow() : audio_(std::make_unique<AudioOutput>())
@@ -60,9 +66,14 @@ MainWindow::MainWindow() : audio_(std::make_unique<AudioOutput>())
             if (confirmDiscard() && openConfig(file))
                 powerOn();
         } else {
-            insertFloppyImage(0, file);
+            insertFloppyImage(0, file, shownMachine().floppies[0].writeProtect);
         }
     });
+
+    // The BIOS buffers only 15 keys, so feed characters at a pace it can take.
+    typingTimer_ = new QTimer(this);
+    typingTimer_->setInterval(60);
+    connect(typingTimer_, &QTimer::timeout, this, &MainWindow::typeNext);
 
     setCurrentFile({});
     updateUi();
@@ -211,7 +222,7 @@ void MainWindow::showDiskActivity(int drives)
 void MainWindow::updateUi()
 {
     const bool on = thread_ != nullptr;
-    const fb::MachineConfig &m = config_.machine;
+    const fb::MachineConfig &m = shownMachine();
 
     power_->setText(on ? tr("Power &Off") : tr("Power &On"));
     for (QAction *a : {reset_, pause_, ctrlAltDel_, paste_, screenshot_})
@@ -243,7 +254,7 @@ void MainWindow::updateUi()
     if (!on)
         screen_->showMessage(tr("The machine is off.\n\nMachine > Power On starts it. "
                                 "Configuration > Settings changes the hardware."));
-    screen_->setMonitor(on ? runningVideo_ : m.video, config_.phosphor);
+    screen_->setMonitor(m.video, config_.phosphor);
 
     const QString title = configFile_.isEmpty() ? tr("Untitled") : QFileInfo(configFile_).completeBaseName();
     setWindowTitle(tr("%1[*] - fluxBox").arg(title));
@@ -375,6 +386,8 @@ bool MainWindow::saveConfigAs()
         updateUi();
         return false;
     }
+    if (thread_ && running_.isAt())
+        thread_->post([file = cmosFile()](fb::Machine &m) { m.setCmosFile(file); });
     setCurrentFile(configFile_);
     updateUi();
     return true;
@@ -392,7 +405,7 @@ void MainWindow::editSettings()
         return;
 
     thread_->setSpeed(config_.speedPercent);
-    if (!sameHardware(old.machine, config_.machine)) {
+    if (!sameHardware(running_, config_.machine) && !sameHardware(old.machine, config_.machine)) {
         const auto answer = QMessageBox::question(
             this, tr("Machine Settings"),
             tr("The new hardware settings take effect when the machine is powered on again. "
@@ -400,19 +413,24 @@ void MainWindow::editSettings()
         if (answer == QMessageBox::Yes) {
             powerOff();
             powerOn();
+            return;
         }
-        return;
     }
-    for (int i = 0; i < config_.machine.floppyDrives; ++i) {
-        const fb::FloppyConfig &was = old.machine.floppies[size_t(i)];
-        const fb::FloppyConfig &now = config_.machine.floppies[size_t(i)];
-        if (was.image == now.image && was.writeProtect == now.writeProtect)
+    for (int i = 0; i < running_.floppyDrives; ++i) {
+        const fb::FloppyConfig was = running_.floppies[size_t(i)];
+        const fb::FloppyConfig now = config_.machine.floppies[size_t(i)];
+        if (driveChanges(running_, config_.machine, i)
+            || (was.image == now.image && was.writeProtect == now.writeProtect))
             continue;
-        if (now.image.empty())
-            ejectFloppy(i);
-        else
-            insertFloppyImage(i, fromPath(now.image));
+        if (now.image.empty()) {
+            if (!was.image.empty())
+                ejectFloppy(i);
+            setFloppy(i, {}, now.writeProtect);
+        } else if (!insertFloppyImage(i, fromPath(now.image), now.writeProtect)) {
+            setFloppy(i, was.image, was.writeProtect);  // which is still in there
+        }
     }
+    updateUi();
 }
 
 // ---------------------------------------------------------------------------
@@ -439,18 +457,18 @@ bool MainWindow::powerOn()
     }
 
     fb::MachineConfig hardware = config_.machine;
-    if (hardware.isAt() && !configFile_.isEmpty()) {
-        // The battery-backed setup memory lives next to the configuration.
-        const QFileInfo file(configFile_);
-        hardware.cmosFile = toPath(file.dir().filePath(file.completeBaseName() + ".nvr"));
-    }
+    if (hardware.isAt())
+        hardware.cmosFile = cmosFile();
     auto machine = std::make_unique<fb::Machine>(hardware, std::move(roms));
     QStringList problems;
     for (const std::string &error : machine->diskErrors())
         problems << QString::fromStdString(error);
 
-    runningVideo_ = config_.machine.video;
-    screen_->setMonitor(runningVideo_, config_.phosphor);
+    running_ = hardware;
+    for (int i = 0; i < running_.floppyDrives; ++i)
+        if (!machine->floppy(i))  // it was one of the problems
+            running_.floppies[size_t(i)].image.clear();
+    screen_->setMonitor(running_.video, config_.phosphor);
     screen_->setMouseAttached(machine->hasMouse());
     screen_->showFrame(machine->video().frame());
     thread_ = std::make_unique<EmulatorThread>(
@@ -475,8 +493,19 @@ bool MainWindow::powerOn()
     return true;
 }
 
+// The battery-backed setup memory lives next to the configuration, if that has a name.
+std::filesystem::path MainWindow::cmosFile() const
+{
+    if (configFile_.isEmpty())
+        return {};
+    const QFileInfo file(configFile_);
+    return toPath(file.dir().filePath(file.completeBaseName() + ".nvr"));
+}
+
 void MainWindow::powerOff()
 {
+    typingTimer_->stop();
+    typing_.clear();
     screen_->setMouseAttached(false);
     thread_.reset();
     pause_->setChecked(false);
@@ -517,25 +546,30 @@ void MainWindow::setSpeed(int percent)
 
 void MainWindow::pasteText()
 {
-    // The BIOS buffers only 15 keys, so feed characters at a pace it can take.
-    auto *timer = new QTimer(thread_.get());
-    const QByteArray text = QApplication::clipboard()->text().remove('\r').toLatin1();
-    connect(timer, &QTimer::timeout, timer, [this, timer, text, i = 0]() mutable {
-        if (i >= text.size()) {
-            timer->deleteLater();
-            return;
-        }
-        const fb::AsciiKey key = fb::asciiKey(text[i++]);
-        if (!key.scancode)
-            return;
-        thread_->post([key](fb::Machine &m) {
-            if (key.shift) m.key(0x2A, true);
-            m.key(key.scancode, true);
-            m.key(key.scancode, false);
-            if (key.shift) m.key(0x2A, false);
-        });
+    // A text that is still being typed comes first.
+    typing_ += QApplication::clipboard()->text().remove('\r').toLatin1();
+    if (!typingTimer_->isActive())
+        typingTimer_->start();
+}
+
+void MainWindow::typeNext()
+{
+    if (!thread_ || typing_.isEmpty()) {
+        typingTimer_->stop();
+        return;
+    }
+    if (thread_->isPaused())  // the keyboard itself only remembers a few keys
+        return;
+    const fb::AsciiKey key = fb::asciiKey(typing_.front());
+    typing_.remove(0, 1);
+    if (!key.scancode)
+        return;
+    thread_->post([key](fb::Machine &m) {
+        if (key.shift) m.key(0x2A, true);
+        m.key(key.scancode, true);
+        m.key(key.scancode, false);
+        if (key.shift) m.key(0x2A, false);
     });
-    timer->start(60);
 }
 
 // ---------------------------------------------------------------------------
@@ -544,47 +578,63 @@ void MainWindow::pasteText()
 
 void MainWindow::insertFloppy(int drive)
 {
-    const QString current = fromPath(config_.machine.floppies[size_t(drive)].image);
+    const fb::FloppyConfig &disk = shownMachine().floppies[size_t(drive)];
     const QString file = QFileDialog::getOpenFileName(this, tr("Insert Floppy in Drive %1").arg(QChar('A' + drive)),
-                                                      current, diskFilter());
+                                                      fromPath(disk.image), diskFilter());
     if (!file.isEmpty())
-        insertFloppyImage(drive, file);
+        insertFloppyImage(drive, file, disk.writeProtect);
 }
 
-void MainWindow::insertFloppyImage(int drive, const QString &file)
+// False, after telling the user why, if the image does not go into the drive.
+bool MainWindow::insertFloppyImage(int drive, const QString &file, bool writeProtect)
 {
-    fb::FloppyConfig &slot = config_.machine.floppies[size_t(drive)];
     // Open it here first so that a bad image is reported straight away.
     std::string error;
-    if (!fb::DiskImage::openFloppy(toPath(file), true, error, config_.machine.floppyType(drive))) {
+    if (!fb::DiskImage::openFloppy(toPath(file), true, error, shownMachine().floppyType(drive))) {
         QMessageBox::warning(this, tr("Insert Floppy"),
                              tr("%1 cannot be used.\n\n%2")
                                  .arg(QFileInfo(file).fileName(), QString::fromStdString(error)));
-        return;
+        return false;
     }
-    slot.image = toPath(file);
     if (thread_)
-        thread_->post([drive, slot](fb::Machine &m) {
+        thread_->post([drive, writeProtect, image = toPath(file)](fb::Machine &m) {
             std::string ignored;
-            m.insertFloppy(drive, slot.image, slot.writeProtect, ignored);
+            m.insertFloppy(drive, image, writeProtect, ignored);
         });
+    setFloppy(drive, toPath(file), writeProtect);
     updateUi();
+    return true;
 }
 
 void MainWindow::ejectFloppy(int drive)
 {
-    config_.machine.floppies[size_t(drive)].image.clear();
     if (thread_)
         thread_->post([drive](fb::Machine &m) { m.ejectFloppy(drive); });
+    setFloppy(drive, {}, shownMachine().floppies[size_t(drive)].writeProtect);
     updateUi();
+}
+
+// Notes what is in a drive. If the settings put another drive in its place, theirs
+// keeps the disk chosen for it.
+void MainWindow::setFloppy(int drive, const std::filesystem::path &image, bool writeProtect)
+{
+    auto note = [&](fb::MachineConfig &m) {
+        m.floppies[size_t(drive)].image = image;
+        m.floppies[size_t(drive)].writeProtect = writeProtect;
+    };
+    if (!thread_ || !driveChanges(running_, config_.machine, drive))
+        note(config_.machine);
+    if (thread_)
+        note(running_);
 }
 
 void MainWindow::setWriteProtect(int drive, bool on)
 {
-    fb::FloppyConfig &slot = config_.machine.floppies[size_t(drive)];
-    slot.writeProtect = on;
-    if (!slot.image.empty())
-        insertFloppyImage(drive, fromPath(slot.image));
+    const std::filesystem::path image = shownMachine().floppies[size_t(drive)].image;
+    if (image.empty())
+        setFloppy(drive, {}, on);
+    else if (!insertFloppyImage(drive, fromPath(image), on))
+        updateUi();  // takes back the check mark
 }
 
 // ---------------------------------------------------------------------------

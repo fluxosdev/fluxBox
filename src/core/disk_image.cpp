@@ -202,6 +202,25 @@ bool DiskImage::create(const fs::path &path, const DiskGeometry &geometry, std::
     return true;
 }
 
+bool DiskImage::replace(const fs::path &path, const DiskGeometry &geometry, std::string &error)
+{
+    std::error_code ec;
+    fs::path temporary = path;
+    temporary += ".new";
+    for (int i = 2; fs::exists(temporary, ec); ++i)
+        (temporary = path) += ".new" + std::to_string(i);
+    if (!create(temporary, geometry, error))
+        return false;
+    fs::rename(temporary, path, ec);
+    if (ec) {
+        error = "The existing file cannot be replaced. It may be in use by the running machine.";
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        return false;
+    }
+    return true;
+}
+
 bool DiskImage::contains(int cylinder, int head, int sector) const
 {
     return cylinder >= 0 && cylinder < geometry_.cylinders && head >= 0 && head < geometry_.heads

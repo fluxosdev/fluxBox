@@ -110,9 +110,9 @@ void CmosRtc::write(uint8_t v)
 
 void CmosRtc::raise(uint8_t cause)
 {
-    flags_ |= cause;
-    if (flags_ & memory_[B] & (Periodic | Alarm | Update))
-        flags_ |= 0x80;
+    // The interrupt goes away with its enable bit, too.
+    flags_ = uint8_t((flags_ & 0x7F) | cause);
+    flags_ = uint8_t(flags_ | (flags_ & memory_[B] & (Periodic | Alarm | Update) ? 0x80 : 0));
 }
 
 bool CmosRtc::alarmMatches() const

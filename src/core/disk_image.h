@@ -42,6 +42,9 @@ public:
     // Creates a zero-filled image; refuses to overwrite an existing file.
     static bool create(const std::filesystem::path &path, const DiskGeometry &geometry,
                        std::string &error);
+    // The same in the place of any existing file, which is only lost if it works.
+    static bool replace(const std::filesystem::path &path, const DiskGeometry &geometry,
+                        std::string &error);
 
     // Geometry implied by a floppy image's size; invalid if `drive` cannot read it.
     static DiskGeometry floppyGeometry(int64_t bytes, FloppyType drive = FloppyType::DoubleDensity);

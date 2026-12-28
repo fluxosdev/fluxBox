@@ -113,4 +113,5 @@ void EmulatorThread::run()
         if (!paused_ && speed != 0)
             msleep(2);
     }
+    runPosted();  // what came just before the end still counts
 }

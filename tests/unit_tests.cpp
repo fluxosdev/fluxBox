@@ -26,6 +26,7 @@
 #include <QDir>
 #include <QFile>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QTemporaryDir>
 
@@ -631,6 +632,10 @@ void testClock()
     rtc.write(0x42);  // periodic interrupts
     rtc.tick(4772727 / 1000);
     CHECK(rtc.irq());
+    rtc.write(0x02);  // no more of them, and not this one either
+    CHECK(!rtc.irq());
+    rtc.write(0x42);  // but it has not been forgotten
+    CHECK(rtc.irq() && reg(0x0C) == 0xC0 && !rtc.irq());
 
     // Nothing stops a program from setting month 0. It has 31 days.
     auto midnight = [&](uint8_t day) {
@@ -721,6 +726,24 @@ void testSerial()
     m->move(0, 0, 0);
     CHECK(next() == 0x40 && next() == 0 && next() == 0);
     CHECK(next() == -1);
+
+    // A click that is over before the line is free, while the pointer moves.
+    m->move(5, 0, 0);
+    uart.tick(50);
+    m->move(1, 0, 1);
+    m->move(2, 0, 1);
+    m->move(0, 0, 0);
+    CHECK(next() == 0x40 && next() == 5 && next() == 0);
+    CHECK(next() == 0x60 && next() == 3 && next() == 0);
+    CHECK(next() == 0x40 && next() == 0 && next() == 0);
+    CHECK(next() == -1);
+    // However many there are, the last state arrives.
+    for (int i = 0; i < 1000; ++i)
+        m->move(0, 0, i & 1);
+    int buttons = -1, bytes = 0;
+    for (int b; (b = next()) != -1; ++bytes)
+        buttons = b & 0x40 ? b : buttons;
+    CHECK(buttons == 0x60 && bytes < 100);
 }
 
 void testAtDisk(const QDir &dir)
@@ -772,6 +795,45 @@ void testAtDisk(const QDir &dir)
         same &= ata.readData() == uint16_t(i * 257);
     CHECK(same);
     CHECK(command(0x20, 0xA0, 1, 64, 0, 0) & 0x01);  // no such sector
+
+    // A transfer stands still while the other drive is selected, there or not.
+    auto wait = [&ata] {  // the status of a drive that is not there would not tell
+        for (int i = 0; i < 100; ++i)
+            ata.tick(500);
+    };
+    auto interrupted = [&](uint8_t other, int status) {
+        CHECK(command(0x30, 0xE0, 2, 0, 0, 0) & 0x08);
+        for (int i = 0; i < 512; ++i) {
+            if (i == 100) {
+                ata.write(6, other);
+                CHECK(ata.alternateStatus() == status);
+                for (int n = 0; n < 512; ++n)
+                    ata.writeData(0xBAD);
+                wait();
+                ata.write(6, 0xE0);
+            }
+            ata.writeData(uint16_t(i));
+            settle();
+        }
+        CHECK(!(settle() & 0x09));
+        CHECK(command(0x20, 0xE0, 2, 0, 0, 0) & 0x08);
+        ata.write(6, other);
+        bool silent = true, whole = true;
+        for (int n = 0; n < 512; ++n)
+            silent &= ata.readData() == 0xFFFF;
+        wait();
+        ata.write(6, 0xE0);
+        for (int i = 0; i < 512; ++i, settle())
+            whole &= ata.readData() == uint16_t(i);
+        CHECK(silent && whole);
+    };
+    interrupted(0xF0, 0);
+    const auto second = toPath(dir.filePath("ata2.img"));
+    CHECK(fb::DiskImage::create(second, {100, 16, 63}, error));
+    ata.attach(1, fb::DiskImage::openHardDisk(second, {}, error));
+    interrupted(0xF0, 0x50);
+    CHECK(command(0x20, 0xF0, 1, 0, 0, 0) & 0x08);
+    CHECK(ata.readData() == 0);  // nothing went to the wrong disk
 }
 
 void testEga()
@@ -927,6 +989,25 @@ void testDiskImages(const QDir &dir)
         CHECK(image && image->read(39, 1, 9, in.data()) && in == out);
         CHECK(image && !image->write(0, 0, 1, out.data()));
     }
+
+    // A new image takes the place of an old one, which stays if that fails.
+    auto start = [&] {
+        auto image = fb::DiskImage::openFloppy(floppy, true, error);
+        return image && image->read(39, 1, 9, in.data()) ? int(in[0]) : -1;
+    };
+    CHECK(!fb::DiskImage::replace(floppy, {2'000'000'000, 255, 63}, error) && !error.empty());
+    CHECK(start() == 0xE5);
+    CHECK(fb::DiskImage::replace(floppy, {40, 2, 9}, error));
+    CHECK(start() == 0);
+#ifdef Q_OS_WIN  // other systems let go of the name of an open file
+    {
+        const auto open = fb::DiskImage::openFloppy(floppy, false, error);
+        CHECK(open && !fb::DiskImage::replace(floppy, {80, 2, 9}, error));
+    }
+    CHECK(std::filesystem::file_size(floppy) == 368640);
+#endif
+    CHECK(fb::DiskImage::replace(toPath(dir.filePath("fresh.img")), {80, 2, 9}, error));
+    CHECK(dir.entryList({"*.new*"}).isEmpty());
 
     for (const fb::DiskGeometry g : {fb::DiskGeometry{306, 4, 17}, fb::DiskGeometry{615, 4, 17},
                                      fb::DiskGeometry{306, 8, 17}, fb::DiskGeometry{1024, 16, 17}}) {
@@ -1219,6 +1300,29 @@ void testSettingsDialog(const QDir &dir)
     SettingsDialog::setChosenPath(path, dir.filePath("big.img"));
     CHECK(fromPath(disk().image) == dir.filePath("big.img"));
     CHECK(disk().cylinders == 0 && disk().heads == 0 && disk().sectors == 0);
+
+    // A ROM folder is searched when it is complete, not after every key.
+    QLineEdit *folder = nullptr;
+    for (QLineEdit *edit : dialog.findChildren<QLineEdit *>())
+        if (edit->placeholderText() == "Automatic")
+            folder = edit;
+    const QString typed = QDir::toNativeSeparators(dir.filePath("typed")), chosen = QDir::toNativeSeparators(dir.filePath("chosen"));
+    auto searched = [&dialog](const QString &name) {
+        for (const QLabel *label : dialog.findChildren<QLabel *>())
+            if (label->text().contains("Searched folders:"))
+                return label->text().contains(name);
+        return false;
+    };
+    CHECK(folder);
+    if (!folder)
+        return;
+    folder->setText(typed);
+    CHECK(!searched(typed) && fromPath(dialog.config().machine.romDirectory) == QDir::fromNativeSeparators(typed));
+    QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(folder, &enter);
+    CHECK(searched(typed));
+    SettingsDialog::setChosenPath(folder, chosen);
+    CHECK(searched(chosen) && !searched(typed));
 }
 
 void testKeymap()
@@ -1241,6 +1345,7 @@ void testKeymap()
     CHECK(code(Qt::Key_Control, 0x11D) == 0x1D);
     CHECK(code(Qt::Key_Enter, 0x11C) == 0x1C);
     CHECK(code(Qt::Key_F11, 0x57) == 0 && code(Qt::Key_F12, 0x58) == 0);  // host shortcuts
+    CHECK(code(Qt::Key_Cancel, 0x146, Qt::ControlModifier) == 0x46);      // Ctrl+Break
 #endif
 }
 
