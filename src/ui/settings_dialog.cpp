@@ -97,12 +97,15 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
 
     connect(machine_, &QComboBox::currentIndexChanged, this, [this] {
         fillBiosList(fb::defaultBios(machine()));
-        const bool at = config().machine.isAt();
-        if (at)  // what these machines were usually sold with, or better
-            fillRamList(std::max(640, ram_->currentData().toInt()));
+        const fb::MachineConfig m = config().machine;
+        if (m.isAt())  // what these machines were usually sold with, or better
+            fillRamList(std::max(m.is386() ? 4096 : 640, m.ramKb));
+        if (m.is386() && (m.video == fb::VideoType::Mda || m.video == fb::VideoType::Cga))
+            selectData(video_, int(fb::VideoType::Vga));
         fillCpuList(0);
+        const bool clone = m.isAt() && m.machine != fb::MachineType::At5170;
         for (const FloppyRow &row : floppies_)
-            selectData(row.type, int(machine() == fb::MachineType::Generic286 ? fb::FloppyType::M1_44 : fb::FloppyType::M1_2));
+            selectData(row.type, int(clone ? fb::FloppyType::M1_44 : fb::FloppyType::M1_2));
         refresh();
     });
     connect(bios_, &QComboBox::currentIndexChanged, this, [this] {
@@ -165,6 +168,7 @@ QWidget *SettingsDialog::createSystemPage()
     machine_->addItem(tr("Generic XT clone"), int(fb::MachineType::XtClone));
     machine_->addItem(tr("IBM PC/AT (5170, 1984)"), int(fb::MachineType::At5170));
     machine_->addItem(tr("Generic 286 PC"), int(fb::MachineType::Generic286));
+    machine_->addItem(tr("Generic 386 PC"), int(fb::MachineType::Generic386));
     form->addRow(tr("Machine:"), machine_);
 
     bios_ = new QComboBox;
@@ -185,11 +189,12 @@ QWidget *SettingsDialog::createSystemPage()
     video_->addItem(tr("MDA - Monochrome Display Adapter"), int(fb::VideoType::Mda));
     video_->addItem(tr("CGA - Color/Graphics Adapter"), int(fb::VideoType::Cga));
     video_->addItem(tr("EGA - Enhanced Graphics Adapter, 256 KB"), int(fb::VideoType::Ega));
+    video_->addItem(tr("VGA - Video Graphics Array, 256 KB"), int(fb::VideoType::Vga));
     form->addRow(tr("Display:"), video_);
     customVideoBios_ = new QLineEdit;
-    customVideoBios_->setPlaceholderText(tr("Optional - replaces IBM's EGA BIOS"));
-    form->addRow(tr("Custom EGA BIOS:"),
-                 pathRow(customVideoBios_, tr("Select EGA BIOS Image"), tr("ROM images (*.bin *.rom);;All files (*)")));
+    customVideoBios_->setPlaceholderText(tr("Optional - replaces the EGA's or VGA's own BIOS"));
+    form->addRow(tr("Custom video BIOS:"),
+                 pathRow(customVideoBios_, tr("Select Video BIOS Image"), tr("ROM images (*.bin *.rom);;All files (*)")));
     phosphor_ = new QComboBox;
     phosphor_->addItem(tr("Green"), "green");
     phosphor_->addItem(tr("Amber"), "amber");
@@ -322,8 +327,8 @@ QWidget *SettingsDialog::createRomsPage()
 {
     auto *page = new QWidget;
     auto *layout = new QVBoxLayout(page);
-    auto *intro = new QLabel(tr("fluxBox runs the machines' real ROMs. The open-source GLaBIOS and Atlas 286 are "
-                                "included; IBM's ROMs are copyrighted and are not. "
+    auto *intro = new QLabel(tr("fluxBox runs the machines' real ROMs. The open-source GLaBIOS, Atlas 286 and "
+                                "SeaBIOS are included; IBM's ROMs are copyrighted and are not. "
                                 "Files are recognised by content, so their names do not matter."));
     intro->setWordWrap(true);
     layout->addWidget(intro);
@@ -359,7 +364,9 @@ void SettingsDialog::fillRamList(int preferredKb)
     ram_->clear();
     int best = 0;
     for (int kb : fb::ramSizes(bios())) {
-        ram_->addItem(kb > 640 ? tr("%1 KB (640 KB and %2 KB extended)").arg(kb).arg(kb - 640) : tr("%1 KB").arg(kb), kb);
+        ram_->addItem(machine() == fb::MachineType::Generic386 && kb % 1024 == 0 ? tr("%1 MB").arg(kb / 1024)
+                      : kb > 640 ? tr("%1 KB (640 KB and %2 KB extended)").arg(kb).arg(kb - 640)
+                                 : tr("%1 KB").arg(kb), kb);
         if (kb <= preferredKb)
             best = ram_->count() - 1;
     }
@@ -372,7 +379,7 @@ void SettingsDialog::fillCpuList(int preferredMhz)
     const fb::BiosInfo &info = fb::biosInfo(bios());
     cpu_->clear();
     for (int mhz : fb::cpuSpeeds(machine(), customBios_->text().trimmed().isEmpty() ? info.maxMhz : 0))
-        cpu_->addItem(tr("80286, %1 MHz").arg(mhz), mhz);
+        cpu_->addItem(tr("%1, %2 MHz").arg(machine() == fb::MachineType::Generic386 ? "80386" : "80286").arg(mhz), mhz);
     cpu_->setEnabled(cpu_->count() > 1);
     if (cpu_->count() == 0)
         cpu_->addItem(tr("8088, 4.77 MHz"), 0);
@@ -418,9 +425,9 @@ void SettingsDialog::refresh(bool rescanRoms)
 {
     const fb::MachineConfig m = config().machine;
     phosphor_->setEnabled(m.video == fb::VideoType::Mda);
-    fpu_->setText(m.isAt() ? tr("Intel 80287 math coprocessor") : tr("Intel 8087 math coprocessor"));
+    fpu_->setText(tr("Intel %1 math coprocessor").arg(m.fpuName()));
     bios_->setEnabled(m.customBios.empty());
-    customVideoBios_->parentWidget()->setEnabled(m.video == fb::VideoType::Ega);
+    customVideoBios_->parentWidget()->setEnabled(m.video == fb::VideoType::Ega || m.video == fb::VideoType::Vga);
     for (size_t i = 0; i < floppies_.size(); ++i) {
         floppies_[i].container->setEnabled(int(i) < m.floppyDrives);
         floppies_[i].type->setVisible(m.isAt());

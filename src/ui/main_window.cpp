@@ -246,13 +246,14 @@ void MainWindow::updateUi()
     }
     lights_[2]->setVisible(m.hasHardDisk());
 
-    const QString names[] = {tr("IBM PC"), tr("IBM PC/XT"), tr("XT clone"), tr("IBM PC/AT"), tr("Generic 286")};
-    const QString adapters[] = {tr("MDA"), tr("CGA"), tr("EGA")};
+    const QString names[] = {tr("IBM PC"), tr("IBM PC/XT"), tr("XT clone"), tr("IBM PC/AT"), tr("Generic 286"),
+                             tr("Generic 386")};
+    const QString adapters[] = {tr("MDA"), tr("CGA"), tr("EGA"), tr("VGA")};
     QString name = names[int(m.machine)];
     if (m.isAt())
         name = tr("%1, %2 MHz").arg(name).arg(m.clockMhz());
     if (m.fpu)
-        name += m.isAt() ? QStringLiteral(", 80287") : QStringLiteral(", 8087");
+        name += QStringLiteral(", ") + m.fpuName();
     machineLabel_->setText(tr("%1, %2 KB, %3").arg(name).arg(m.ramKb).arg(adapters[int(m.video)]));
     if (!on || pause_->isChecked())
         speedLabel_->setText(on ? tr("Paused") : tr("Off"));

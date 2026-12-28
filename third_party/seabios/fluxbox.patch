@@ -1,0 +1,76 @@
+--- a/src/byteorder.h
++++ b/src/byteorder.h
+@@ -13,7 +13,8 @@
+     return ((u64)__swab32_constant(val) << 32) | __swab32_constant(val>>32);
+ }
+ static inline u32 __swab32(u32 val) {
+-    asm("bswapl %0" : "+r"(val));
++    // The 386 has no BSWAP.
++    asm("rolw $8, %w0\n\troll $16, %0\n\trolw $8, %w0" : "+q"(val) : : "cc");
+     return val;
+ }
+ static inline u64 __swab64(u64 val) {
+--- a/src/optionroms.c
++++ b/src/optionroms.c
+@@ -463,8 +463,13 @@
+     RunPCIroms = romfile_loadint("etc/pci-optionrom-exec", 2);
+     ScreenAndDebug = romfile_loadint("etc/screen-and-debug", 1);
+ 
++    // A video card on an ISA bus has its rom in place already.
++    struct rom_header *isarom = (void*)BUILD_ROM_START;
++    if (is_valid_rom(isarom) && !init_optionrom(isarom, 0, 1))
++        have_vga = 1;
++
+     // Clear option rom memory
+-    memset((void*)BUILD_ROM_START, 0, rom_get_max() - BUILD_ROM_START);
++    memset((void*)rom_get_last(), 0, rom_get_max() - rom_get_last());
+ 
+     // Find and deploy PCI VGA rom.
+     struct pci_device *pci;
+--- a/src/hw/floppy.c
++++ b/src/hw/floppy.c
+@@ -34,7 +34,7 @@
+ #define FLOPPY_GAPLEN 0x1B
+ #define FLOPPY_FORMAT_GAPLEN 0x6c
+ #define FLOPPY_PIO_TIMEOUT 1000
+-#define FLOPPY_IRQ_TIMEOUT 5000
++#define FLOPPY_IRQ_TIMEOUT 2000 // as in IBM's BIOS
+ #define FLOPPY_SPECIFY1 0xAF  // step rate 12ms, head unload 240ms
+ #define FLOPPY_SPECIFY2 0x02  // head load time 4ms, DMA used
+ #define FLOPPY_STARTUP_TIME 8 // 1 second
+@@ -450,6 +450,9 @@
+ 
+     u8 data_rate = GET_GLOBAL(FloppyInfo[stype].data_rate);
+     int ret = floppy_drive_readid(floppyid, data_rate, 0);
++    if (ret == DISK_RET_ETIMEOUT)
++        // Nothing turns in the drive: it is empty, so other formats won't do.
++        return ret;
+     if (ret) {
+         // Attempt media sense.
+         for (stype=1; ; stype++) {
+--- a/src/misc.c
++++ b/src/misc.c
+@@ -62,6 +62,11 @@
+ mathcp_setup(void)
+ {
+     dprintf(3, "math cp init\n");
++    // Without a coprocessor nothing answers and the memory keeps its value.
++    u16 status = 0x5a5a;
++    asm volatile("fninit\n\tfnstsw %0" : "+m"(status));
++    if (status)
++        return;
+     // 80x87 coprocessor installed
+     set_equipment_flags(0x02, 0x02);
+     enable_hwirq(13, FUNC16(entry_75));
+--- a/src/pcibios.c
++++ b/src/pcibios.c
+@@ -234,6 +234,9 @@
+ void
+ bios32_init(void)
+ {
++    // All it leads to is the PCI BIOS.
++    if (!CONFIG_PCIBIOS)
++        return;
+     dprintf(3, "init bios32\n");
+ 
+     BIOS32HEADER.entry = (u32)entry_bios32;

@@ -22,7 +22,9 @@ ScreenWidget::ScreenWidget(QWidget *parent) : QWidget(parent)
 
 void ScreenWidget::setMonitor(fb::VideoType type, const QString &phosphor)
 {
-    if (type == fb::VideoType::Ega) {
+    if (type == fb::VideoType::Vga) {
+        palette_.clear();  // the adapter makes the colours itself
+    } else if (type == fb::VideoType::Ega) {
         // The 5154: two lines for each colour, worth two thirds and one third.
         palette_.clear();
         for (int p = 0; p < 64; ++p) {
@@ -41,7 +43,7 @@ void ScreenWidget::setMonitor(fb::VideoType type, const QString &phosphor)
     } else {
         palette_ = {0xFF000000, 0xFF1EB44B, 0xFF64FF8C};
     }
-    if (!image_.isNull())
+    if (image_.format() == QImage::Format_Indexed8 && !palette_.isEmpty())
         image_.setColorTable(palette_);
     update();
 }
@@ -54,14 +56,26 @@ void ScreenWidget::setSmoothScaling(bool on)
 
 void ScreenWidget::showFrame(const fb::Frame &frame)
 {
-    if (frame.width <= 0 || frame.pixels.empty())
+    const bool rgb = !frame.rgb.empty();
+    if (frame.width <= 0 || (!rgb && frame.pixels.empty()))
         return;
-    if (image_.width() != frame.width || image_.height() != frame.height) {
-        image_ = QImage(frame.width, frame.height, QImage::Format_Indexed8);
-        image_.setColorTable(palette_);
+    const QImage::Format format = rgb ? QImage::Format_RGB32 : QImage::Format_Indexed8;
+    if (image_.width() != frame.width || image_.height() != frame.height || image_.format() != format) {
+        image_ = QImage(frame.width, frame.height, format);
+        if (!rgb)
+            image_.setColorTable(palette_);
     }
-    for (int y = 0; y < frame.height; ++y)
-        std::memcpy(image_.scanLine(y), &frame.pixels[size_t(y) * size_t(frame.width)], size_t(frame.width));
+    const size_t width = size_t(frame.width);
+    for (int y = 0; y < frame.height; ++y) {
+        const size_t at = size_t(y) * width;
+        if (!rgb) {
+            std::memcpy(image_.scanLine(y), &frame.pixels[at], width);
+            continue;
+        }
+        QRgb *const line = reinterpret_cast<QRgb *>(image_.scanLine(y));
+        for (size_t x = 0; x < width; ++x)
+            line[x] = 0xFF000000u | frame.rgb[at + x];
+    }
     message_.clear();
     update();
 }

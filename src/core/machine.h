@@ -1,9 +1,10 @@
-// The complete PC, PC/XT or PC/AT: system board, adapters and their wiring.
+// The complete PC, PC/XT, PC/AT or 386 clone: system board, adapters and their wiring.
 #pragma once
 
 #include "config.h"
 #include "cmos_rtc.h"
 #include "cpu286.h"
+#include "cpu386.h"
 #include "cpu8088.h"
 #include "dma8237.h"
 #include "fdc765.h"
@@ -63,8 +64,8 @@ public:
     bool takeHardDiskActivity() { return at_ ? ata_.takeActivity() : hdc_.takeActivity(); }
 
     uint8_t peek(uint32_t address) const;  // side-effect free
-    uint16_t codeSegment() const { return at_ ? cpu286_.s.seg[Cpu286::CS].selector : cpu_.sregs[Cpu8088::CS]; }
-    uint16_t instructionPointer() const { return at_ ? cpu286_.s.ip : cpu_.ip; }
+    uint16_t codeSegment() const;
+    uint32_t instructionPointer() const { return i386_ ? cpu386_.s.eip : at_ ? cpu286_.s.ip : cpu_.ip; }
     uint8_t postCode() const { return pages_[0]; }  // last value an AT BIOS wrote to port 80h
 
 private:
@@ -76,6 +77,13 @@ private:
     void ioWrite16(uint16_t port, uint16_t value) override;
     bool interruptPending() override { return pic_.pending(); }
     uint8_t interruptAcknowledge() override;
+    uint8_t *directPage(uint32_t addr, bool write) override;
+
+    // An AT holds the 21st address line low until software opens the gate.
+    bool a20() const { return kbc_.a20() || (port92_ & 0x02); }
+    uint32_t gated(uint32_t addr) const { return at_ && !a20() ? addr & ~0x100000u : addr; }
+    void resetProcessor();
+    void holdBusy(bool on);
 
     // The bus itself, as DMA sees it: no A20 gate.
     uint8_t busRead(uint32_t addr);
@@ -101,12 +109,15 @@ private:
 
     MachineConfig config_;
     SystemRoms roms_;
-    const bool at_;               // an 80286 machine with the AT's board
+    const bool at_;               // an 80286 or 80386 machine with the AT's board
+    const bool i386_;
     std::vector<uint8_t> ram_;    // base memory, then extended memory
     size_t baseBytes_ = 0;
+    std::vector<uint8_t> shadow_; // RAM at C8000-FFFFF in place of the ROMs; empty if not used
 
     Cpu8088 cpu_;
     Cpu286 cpu286_;
+    Cpu386 cpu386_;
     std::unique_ptr<Fpu> fpu_;    // null: an empty socket
     Pic8259 pic_, pic2_;
     Pit8253 pit_;
@@ -127,6 +138,8 @@ private:
     bool fpuLatch_ = false;       // the AT keeps the processor waiting and IRQ 13 active
     bool nmiEnabled_ = false;     // port A0h of the PC and XT
     uint8_t portB_ = 0;
+    uint8_t port92_ = 0;          // the PS/2's fast A20 gate and reset, on 386 boards
+    bool gateOpen_ = false;       // a20(), as the 80386 last saw it
     uint8_t ppiControl_ = 0x9B;
     uint8_t switches1_ = 0, switches2_ = 0;
     bool timer1Out_ = false;

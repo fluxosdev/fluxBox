@@ -31,6 +31,9 @@ public:
     }
     virtual bool interruptPending() = 0;
     virtual uint8_t interruptAcknowledge() = 0;
+    // The host's copy of a 4 KB page of plain memory, so that the 80386 can skip the
+    // calls above; null if accesses must go through them. ROM is not writable.
+    virtual uint8_t *directPage(uint32_t, bool /*write*/) { return nullptr; }
 };
 
 class Cpu8088 {

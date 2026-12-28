@@ -1,4 +1,5 @@
-// The AT's keyboard controller (an Intel 8042) and the 84-key keyboard on it.
+// The AT's keyboard controller (an Intel 8042) and the keyboard on it: the AT's own
+// with 84 keys, or the later one with 101, which knows more commands.
 // The controller also drives the A20 gate and the processor's reset line.
 #pragma once
 
@@ -13,6 +14,8 @@ public:
 
     // What the switches and jumpers wired to the controller say.
     void setInputPort(uint8_t v) { inputPort_ = v; }
+
+    void setEnhancedKeyboard(bool on) { enhanced_ = on; }
 
     // `scancode` is the XT (set 1) code; the controller normally translates to it.
     void keyEvent(uint8_t scancode, bool pressed);
@@ -39,6 +42,7 @@ private:
     static constexpr int kSelfTestClocks = 1500000; // ~0.3 s
 
     uint8_t inputPort_ = 0xBF;
+    bool enhanced_ = false;
     uint8_t outputPort_ = 0xDF;
     uint8_t commandByte_ = 0;
     uint8_t ram_[32] = {};

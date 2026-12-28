@@ -1,11 +1,10 @@
-// Intel 8087 and 80287 math coprocessors.
+// Intel 8087, 80287 and 80387 math coprocessors.
 //
 // All arithmetic is done in software on the 80-bit format, so results do not
-// depend on the host. The behaviour is that of the 8087 family before the 387:
-// projective infinity after FINIT, one kind of NaN that always signals an invalid
-// operation, FPREM without FPREM1 and no FSIN or FCOS. Two simplifications:
-// unnormal operands are taken by value, and FPTAN always returns 1 as the
-// denominator of its result.
+// depend on the host. The first two models have projective infinity after FINIT,
+// one kind of NaN that always signals an invalid operation, FPREM without FPREM1
+// and no FSIN or FCOS. Two simplifications: unnormal operands are taken by value,
+// and FPTAN always returns 1 as the denominator of its result.
 #pragma once
 
 #include <array>
@@ -15,7 +14,7 @@ namespace fb {
 
 class Fpu {
 public:
-    enum class Model { I8087, I80287 };
+    enum class Model { I8087, I80287, I80387 };
     enum Exception : uint8_t { I = 0x01, D = 0x02, Z = 0x04, O = 0x08, U = 0x10, P = 0x20 };
 
     // An 80-bit register: sign and exponent, then the significand with its explicit top bit.
@@ -29,11 +28,16 @@ public:
         int size = 0;
         bool write = false;
     };
-    static constexpr int kMaxOperand = 94;
+    static constexpr int kMaxOperand = 108;
 
-    // Where the instruction and its operand are, for exception handlers.
+    // Where the instruction and its operand are, for exception handlers. The last two
+    // choose the 387's layout of the saved environment.
     struct Pointers {
-        uint16_t cs = 0, ip = 0, segment = 0, offset = 0;
+        uint16_t cs = 0;
+        uint32_t ip = 0;
+        uint16_t segment = 0;
+        uint32_t offset = 0;
+        bool protectedMode = false, wide = false;
     };
 
     // The coprocessor runs `numerator / denominator` processor clocks per clock of its own.
@@ -43,7 +47,8 @@ public:
     void reset();  // the RESET pin
 
     // `opcode` is the low three bits of the ESC byte followed by the ModR/M byte.
-    static Operand operand(unsigned opcode);
+    // `wide` is the 386's 32-bit operand size, which changes saved environments.
+    static Operand operand(unsigned opcode, bool wide = false);
     // Whether the processor must wait for the previous instruction; the FNxxx forms do not.
     static bool synchronizes(unsigned opcode);
     // Executes an instruction. `data` holds the memory operand or receives it; false
@@ -55,7 +60,7 @@ public:
     void tick(int processorClocks) { busy_ = busy_ > processorClocks ? busy_ - processorClocks : 0; }
 
     bool exceptionPending() const { return sw_ & ~cw_ & 0x3F; }
-    // The 8087's INT pin or the 80287's ERROR pin.
+    // The 8087's INT pin or the other models' ERROR pin.
     bool interrupt() const
     {
         return exceptionPending() && !(model_ == Model::I8087 && (cw_ & 0x80));
@@ -72,10 +77,13 @@ private:
     struct Wide;
 
     static Num unpack(const Reg &r);
+    bool is387() const { return model_ == Model::I80387; }
     bool masked(uint8_t exception);  // records it; true if the program masked it
+    bool stackFault(bool overflow);
+    bool propagate(Reg &nan);
     int rounding() const { return cw_ >> 10 & 3; }
     int precision() const;
-    bool affine() const { return cw_ & 0x1000; }
+    bool affine() const { return is387() || (cw_ & 0x1000); }
 
     // Results. All of them raise the exceptions that rounding causes.
     Reg pack(bool negative, int exponent, uint64_t hi, uint64_t lo, int bits = 64);
@@ -105,14 +113,16 @@ private:
     bool add(const Num &a, const Num &b, bool subtract, Reg &out);
     bool multiply(const Num &a, const Num &b, Reg &out);
     bool divide(const Num &a, const Num &b, Reg &out);
-    bool compare(const Reg &a, const Reg &b);
+    bool compare(const Reg &a, const Reg &b, bool quiet = false);
 
     void squareRoot();
-    void remainder();
+    void remainder(bool nearest);
     void roundToInteger();
     void scale();
     void extract();
     void examine();
+    bool outOfRange(const Num &n);
+    void sineCosine(bool wantSine, bool wantCosine);
     void tangent();
     void arcTangent();
     void power();
@@ -130,7 +140,7 @@ private:
     std::array<bool, 8> empty_{};
     int top_ = 0;
     uint16_t cw_ = 0, sw_ = 0;  // sw_ holds the exception flags and condition codes only
-    bool protectedMode_ = false;
+    bool protectedMode_ = false, wide_ = false;
     Pointers at_;
     uint16_t opcode_ = 0;
     int busy_ = 0;

@@ -12,7 +12,7 @@
 
 namespace fb {
 
-class Ega final : public VideoCard {
+class Ega : public VideoCard {
 public:
     Ega();
 
@@ -32,21 +32,39 @@ public:
 
     std::vector<std::vector<uint8_t>> textScreen() const override;
 
-private:
+protected:
     static constexpr uint32_t kPlaneSize = 0x10000;
 
+    // What a line number has to reach for things to happen.
+    struct Vertical { int total, displayEnd, sync, syncLines, split; };
+
+    // --- where the VGA differs ---------------------------------------------
+    virtual Vertical vertical() const;
+    virtual int horizontalTotal() const { return crtc_[0] + 2; }  // in characters
+    virtual int64_t dotClock() const { return (misc_ >> 2 & 3) == 1 ? 16257000 : 14318181; }
+    virtual bool doubleScan() const { return false; }
+    virtual bool blanked() const { return !(attrIndex_ & 0x20); }  // the CPU owns the palette
+    virtual bool cursorLine() const;
+    virtual int fontOffset(bool second) const { return (second ? seq_[3] >> 2 & 3 : seq_[3] & 3) * 0x4000; }
+    virtual uint16_t mapAddress(uint16_t counter, int rowScan) const;
+    // What the monitor shows for a palette register's six lines.
+    virtual uint8_t monitorColour(uint8_t palette) const;
+    virtual bool eightBitPixels() const { return false; }
+    virtual void writeCrtc(uint8_t v);
+    virtual void splitStarts() {}
+    virtual void lineDrawn() {}
+    virtual void finishFrame();
+
     uint32_t windowOffset(uint32_t addr) const;
+    // Which planes a processor access reaches, and where in them.
+    virtual uint32_t readPlane(uint32_t at, int &plane) const;
+    virtual uint32_t writePlanes(uint32_t at, int &planes) const;
     uint8_t readPlanes(uint32_t addr, std::array<uint8_t, 4> &latches) const;
-    void writeCrtc(uint8_t v);
+    uint8_t readStatus();
     void nextLine();
     void renderLine();
-    void finishFrame();
-    uint16_t mapAddress(uint16_t counter, int rowScan) const;
-    uint8_t monitorColour(uint8_t palette) const;
     int characterDots() const { return seq_[1] & 1 ? 8 : 9; }
     int columns() const { return crtc_[1] + 1; }
-    // Nine-bit vertical registers keep their top bit in the overflow register.
-    int vertical(int reg, int overflowBit) const { return crtc_[size_t(reg)] | (crtc_[7] >> overflowBit & 1) << 8; }
 
     std::vector<uint8_t> vram_;  // four planes, interleaved by byte
     std::array<uint8_t, 4> latch_{};
@@ -67,10 +85,12 @@ private:
     uint16_t rowStart_ = 0;  // address counter at the start of the row
     uint16_t startLatch_ = 0;
     bool active_ = false;    // the line is inside the displayed area
+    bool secondScan_ = false;  // of two lines that show the same
+    bool panning_ = true;    // off below a split screen, if the VGA is told so
     int syncLeft_ = 0;       // lines of vertical sync still to go
     unsigned fields_ = 0;
 
-    static constexpr int kMaxWidth = 1024, kMaxLines = 512;
+    static constexpr int kMaxWidth = 1024, kMaxLines = 1024;
     std::vector<uint8_t> raster_;
     int width_ = 0, lines_ = 0;
 };

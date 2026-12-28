@@ -2,10 +2,10 @@
 //
 //   fluxbox-headless --roms DIR [options] action...
 //
-// Options: --pc | --xt | --clone | --at | --286, --bios KEY, --mhz N, --ram KB,
-//          --mda | --cga | --ega, --drives N, --fda FILE, --fdb FILE, --protect,
+// Options: --pc | --xt | --clone | --at | --286 | --386, --bios KEY | --bios-file FILE, --mhz N, --ram KB,
+//          --mda | --cga | --ega | --vga, --video-bios FILE, --drives N, --fda FILE, --fdb FILE, --protect,
 //          --drive-type 360|720|1200|1440 (both drives), --hd0 FILE, --hd1 FILE,
-//          --fpu (8087 or 80287), --mouse 1|2, --serial 1|2 (nothing attached), --record 1|2=FILE, --cmos FILE
+//          --fpu (8087, 80287 or 80387), --mouse 1|2, --serial 1|2 (nothing attached), --record 1|2=FILE, --cmos FILE
 // Actions, run in order:
 //   wait=SECONDS          emulate for that long
 //   until=TEXT[@SECONDS]  run until TEXT is on screen; fail after SECONDS (60)
@@ -97,6 +97,8 @@ void savePpm(const fb::Machine &m, const std::string &file, fb::VideoType type)
     const fb::Frame &f = m.video().frame();
     std::ofstream out(file, std::ios::binary);
     out << "P6\n" << f.width << " " << f.height << "\n255\n";
+    for (uint32_t p : f.rgb)
+        out.put(char(p >> 16)).put(char(p >> 8)).put(char(p));
     for (uint8_t p : f.pixels) {
         uint8_t ega[3];
         for (int c = 0; c < 3; ++c)
@@ -125,9 +127,13 @@ int main(int argc, char **argv)
         else if (a == "--clone") config.machine = fb::MachineType::XtClone;
         else if (a == "--at") config.machine = fb::MachineType::At5170;
         else if (a == "--286") config.machine = fb::MachineType::Generic286;
+        else if (a == "--386") config.machine = fb::MachineType::Generic386;
+        else if (a == "--bios-file") config.customBios = value();
+        else if (a == "--video-bios") config.customVideoBios = value();
         else if (a == "--mhz") config.cpuMhz = std::atoi(value().c_str());
         else if (a == "--fpu") config.fpu = true;
         else if (a == "--ega") config.video = fb::VideoType::Ega;
+        else if (a == "--vga") config.video = fb::VideoType::Vga;
         else if (a == "--cmos") config.cmosFile = value();
         else if (a == "--drive-type") {
             const std::string kb = value();
@@ -160,7 +166,7 @@ int main(int argc, char **argv)
         } else fail("unknown option " + a);
     }
     if (!biosSet) config.bios = fb::defaultBios(config.machine);
-    if (config.isAt() && !ramSet) config.ramKb = 640;
+    if (config.isAt() && !ramSet) config.ramKb = config.is386() ? 4096 : 640;
     if (!drivesSet && !config.floppies[1].image.empty()) config.floppyDrives = 2;
     for (fb::FloppyConfig &f : config.floppies) f.writeProtect = protect;
 

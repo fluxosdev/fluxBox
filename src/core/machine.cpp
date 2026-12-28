@@ -1,6 +1,7 @@
 #include "machine.h"
 
 #include "ega.h"
+#include "vga.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,22 +14,23 @@ namespace fb {
 namespace {
 constexpr uint32_t kVideoRomBase = 0xC0000;
 constexpr uint32_t kFixedDiskRomBase = 0xC8000;
-constexpr uint32_t kSystemRomBase = 0xF0000;
+constexpr uint32_t kShadowBase = 0xC8000;
 constexpr uint32_t kExtendedBase = 0x100000;
 constexpr size_t kDriveTable = 0x3FF;  // drive types in the 62X0822 ROM
 constexpr size_t kDriveEntry = 16;
 constexpr size_t kAtDriveTable = 0xE401;  // drive types in an AT BIOS, from type 1
-
 } // namespace
 
 Machine::Machine(const MachineConfig &config, SystemRoms roms)
     : config_(config),
       roms_(std::move(roms)),
       at_(config.isAt()),
+      i386_(config.is386()),
       ram_(size_t(config.ramKb) * 1024, 0),
       baseBytes_(std::min(ram_.size(), size_t(640) * 1024)),
       cpu_(*this),
       cpu286_(*this),
+      cpu386_(*this),
       fdc_(dma_),
       hdc_(dma_)
 {
@@ -36,28 +38,37 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
         video_ = std::make_unique<Mda>(roms_.font);
     else if (config_.video == VideoType::Cga)
         video_ = std::make_unique<Cga>(roms_.font);
-    else
+    else if (config_.video == VideoType::Ega)
         video_ = std::make_unique<Ega>();
+    else
+        video_ = std::make_unique<Vga>();
+    if (roms_.shadow)
+        shadow_.resize(kExtendedBase - kShadowBase);
 
     dma_.connect([this](uint32_t a) { return busRead(a); },
                  [this](uint32_t a, uint8_t v) { busWrite(a, v); });
 
     if (config_.fpu) {
         // The AT runs its 80287 at two thirds of the processor's clock.
-        fpu_ = at_ ? std::make_unique<Fpu>(Fpu::Model::I80287, 3, 2) : std::make_unique<Fpu>(Fpu::Model::I8087);
+        fpu_ = i386_ ? std::make_unique<Fpu>(Fpu::Model::I80387)
+               : at_ ? std::make_unique<Fpu>(Fpu::Model::I80287, 3, 2) : std::make_unique<Fpu>(Fpu::Model::I8087);
         cpu_.attach(fpu_.get());
         cpu286_.attach(fpu_.get());
+        cpu386_.attach(fpu_.get());
     }
 
     if (at_) {
         cpuHz_ = config_.clockMhz() * 1000000;
         cpu286_.setWaitStates(1);
+        // Boards for the faster 386s came with a cache.
+        cpu386_.setWaitStates(config_.clockMhz() > 20 ? 0 : 1);
         // 8-bit cycles take four extra clocks of an 8 MHz bus, 16-bit ones just one.
         ioWait_ = std::max(4, config_.clockMhz() / 2);
         fdc_.setHighDensity(true);
         // Keyboard not locked, no manufacturing jumper, all planar memory fitted;
         // the display switch says which IBM adapter is the primary one.
         kbc_.setInputPort(config_.video == VideoType::Mda ? 0xF0 : 0xB0);
+        kbc_.setEnhancedKeyboard(i386_);
         loadCmos();
     } else {
         setSwitches();
@@ -161,6 +172,15 @@ void Machine::loadCmos()
     // Set when the memory expansion option that ends at 640 KB is present.
     cmos_.setByte(0x33, uint8_t((cmos_.byte(0x33) & 0x7F) | (baseKb > 512 ? 0x80 : 0)));
     cmos_.updateChecksum();
+
+    // SeaBIOS as built for emulators: no memory above 16 MB listed apart, translation
+    // of large disks by their size, start from the diskette and then the hard disk.
+    if (roms_.shadow) {
+        for (int at : {0x34, 0x35, 0x38, 0x39})
+            cmos_.setByte(at, 0);
+        cmos_.setByte(0x3D, 0x21);
+        return;
+    }
 
     // Atlas keeps its preferences at 38h-3Dh. Without a valid set it would load
     // defaults over everything, including the drive types above.
@@ -268,13 +288,13 @@ void Machine::attachHardDisks()
 
 void Machine::attachAtHardDisks()
 {
-    Bytes &rom = roms_.system;
-    auto entry = [&rom](int type) { return &rom[kAtDriveTable + size_t(type - 1) * kDriveEntry]; };
+    uint8_t *rom = roms_.segmentF();
+    auto entry = [rom](int type) { return rom + kAtDriveTable + size_t(type - 1) * kDriveEntry; };
     auto shape = [&entry](int type) {
         const uint8_t *e = entry(type);
         return DiskGeometry{e[0] | e[1] << 8, e[2], e[14]};
     };
-    // Atlas asks the drives themselves. Other AT BIOSes have a table of drive
+    // Atlas and SeaBIOS ask the drives themselves. Other AT BIOSes have a table of drive
     // types at a fixed address, starting with the PC/XT's 10 MB drive.
     const bool atlas = config_.customBios.empty() && isAtlas(config_.bios);
     const bool table = !atlas && shape(1) == DiskGeometry{306, 4, 17};
@@ -351,12 +371,19 @@ void Machine::attachAtHardDisks()
 
 void Machine::reset()
 {
+    // Before the processor, which reads the ROM through them.
+    if (!shadow_.empty()) {
+        std::fill(shadow_.begin(), shadow_.end(), uint8_t(0));
+        std::copy(roms_.system.begin(), roms_.system.end(), shadow_.end() - std::ptrdiff_t(roms_.system.size()));
+    }
+    port92_ = 0;
+    gateOpen_ = false;
     cpu_.reset();
-    cpu286_.reset();
+    resetProcessor();
     if (fpu_)
         fpu_->reset();
     fpuInterrupt_ = fpuLatch_ = nmiEnabled_ = false;
-    cpu286_.holdBusy(false);
+    holdBusy(false);
     pic_.reset();
     pic2_.reset();
     pit_.reset(at_);
@@ -403,13 +430,32 @@ void Machine::key(uint8_t scancode, bool pressed)
 // Time
 // ---------------------------------------------------------------------------
 
+void Machine::resetProcessor()
+{
+    cpu286_.reset();
+    cpu386_.reset();
+}
+
+void Machine::holdBusy(bool on)
+{
+    cpu286_.holdBusy(on);
+    cpu386_.holdBusy(on);
+}
+
+uint16_t Machine::codeSegment() const
+{
+    if (i386_)
+        return cpu386_.s.seg[Cpu386::CS].selector;
+    return at_ ? cpu286_.s.seg[Cpu286::CS].selector : cpu_.sregs[Cpu8088::CS];
+}
+
 void Machine::run(int64_t clocks)
 {
     const int64_t end = clock_ + clocks;
     while (clock_ < end) {
         int elapsed;
         if (at_) {
-            const int cpuClocks = cpu286_.step() + std::exchange(waitStates_, 0);
+            const int cpuClocks = (i386_ ? cpu386_.step() : cpu286_.step()) + std::exchange(waitStates_, 0);
             if (fpu_)
                 updateFpu(cpuClocks);
             cpuPhase_ += int64_t(cpuClocks) * kClockHz;
@@ -418,8 +464,12 @@ void Machine::run(int64_t clocks)
             elapsed += dma_.takeStolenClocks();
             // Software leaves protected mode by resetting the processor, either
             // through the keyboard controller or by making it shut down.
-            if (kbc_.takeCpuReset() || cpu286_.isShutdown())
-                cpu286_.reset();
+            if (kbc_.takeCpuReset() || (i386_ ? cpu386_.isShutdown() : cpu286_.isShutdown()))
+                resetProcessor();
+            if (i386_ && a20() != gateOpen_) {
+                gateOpen_ = !gateOpen_;
+                cpu386_.flushTlb();
+            }
             if (elapsed == 0)
                 continue;
         } else {
@@ -482,7 +532,7 @@ void Machine::updateFpu(int cpuClocks)
     if (interrupt && !fpuInterrupt_) {
         if (at_) {
             fpuLatch_ = true;
-            cpu286_.holdBusy(true);
+            holdBusy(true);
         } else if (nmiEnabled_) {
             cpu_.raiseNmi();
         }
@@ -531,21 +581,46 @@ uint8_t Machine::peek(uint32_t addr) const
         return ram_[addr];
     if (addr >= 0xA0000 && addr < kVideoRomBase)
         return video_->decodesMemory(addr) ? video_->memPeek(addr) : 0xFF;
+    const Bytes &rom = roms_.system;
     if (addr >= kExtendedBase) {
         const size_t at = addr - kExtendedBase + baseBytes_;
         if (at < ram_.size())
             return ram_[at];
-        // The ROM also shows at the top of the address space, where an 80286
-        // starts. That must work with the A20 line held low, too.
-        return (addr & 0xEF0000) == 0xEF0000 ? roms_.system[addr & 0xFFFF] : 0xFF;
+        // The ROM also shows at the top of the address space, where the processor
+        // starts. For an 80286 that must work with the A20 line held low, too.
+        if (i386_)
+            return 0u - addr <= rom.size() ? rom[rom.size() - (0u - addr)] : 0xFF;
+        return (addr & 0xEF0000) == 0xEF0000 ? rom[addr & 0xFFFF] : 0xFF;
     }
-    if (addr >= kSystemRomBase)
-        return roms_.system[addr - kSystemRomBase];
+    if (addr >= kShadowBase && !shadow_.empty())
+        return shadow_[addr - kShadowBase];
+    if (addr >= kExtendedBase - rom.size())
+        return rom[addr - (kExtendedBase - rom.size())];
     if (addr >= kVideoRomBase && addr - kVideoRomBase < roms_.video.size())
         return roms_.video[addr - kVideoRomBase];
     if (addr >= kFixedDiskRomBase && addr - kFixedDiskRomBase < roms_.fixedDisk.size())
         return roms_.fixedDisk[addr - kFixedDiskRomBase];
     return 0xFF;
+}
+
+// Memory without side effects, which the 80386 may then use without asking.
+uint8_t *Machine::directPage(uint32_t addr, bool write)
+{
+    addr = gated(addr);
+    auto within = [addr](Bytes &bytes, uint32_t base) {
+        return addr >= base && size_t(addr - base) + 0x1000 <= bytes.size() ? &bytes[addr - base] : nullptr;
+    };
+    if (addr < 0xA0000)
+        return size_t(addr) + 0x1000 <= baseBytes_ ? &ram_[addr] : nullptr;
+    if (addr >= kExtendedBase)
+        return within(ram_, kExtendedBase - uint32_t(baseBytes_));
+    if (uint8_t *page = within(shadow_, kShadowBase))
+        return page;
+    if (write)
+        return nullptr;
+    if (uint8_t *page = within(roms_.system, kExtendedBase - uint32_t(roms_.system.size())))
+        return page;
+    return within(roms_.video, kVideoRomBase);
 }
 
 uint8_t Machine::busRead(uint32_t addr)
@@ -565,6 +640,8 @@ void Machine::busWrite(uint32_t addr, uint8_t value)
         const size_t at = addr - kExtendedBase + baseBytes_;
         if (at < ram_.size())
             ram_[at] = value;
+    } else if (addr >= kShadowBase && !shadow_.empty()) {
+        shadow_[addr - kShadowBase] = value;
     } else if (addr >= 0xA0000 && addr < kVideoRomBase && video_->decodesMemory(addr)) {
         wait(video_->memoryWaitStates());
         video_->memWrite(addr, value);
@@ -573,16 +650,12 @@ void Machine::busWrite(uint32_t addr, uint8_t value)
 
 uint8_t Machine::memRead(uint32_t addr)
 {
-    if (at_ && !kbc_.a20())
-        addr &= ~0x100000u;
-    return busRead(addr);
+    return busRead(gated(addr));
 }
 
 void Machine::memWrite(uint32_t addr, uint8_t value)
 {
-    if (at_ && !kbc_.a20())
-        addr &= ~0x100000u;
-    busWrite(addr, value);
+    busWrite(gated(addr), value);
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +754,7 @@ uint8_t Machine::readAtBoard(uint16_t port)
         return port & 4 ? kbc_.readStatus() : kbc_.readData();
     case 0x7: return port & 1 ? cmos_.read() : 0xFF;
     case 0x8: return pages_[port & 0x0F];
+    case 0x9: return i386_ && port == 0x92 ? port92_ : 0xFF;
     case 0xA: case 0xB: return pic2_.read(port & 1);
     case 0xC: case 0xD: return dma2_.read(port >> 1 & 0x0F);
     default: return 0xFF;
@@ -718,12 +792,19 @@ void Machine::writeAtBoard(uint16_t port, uint8_t v)
         case 0x2: dma_.setPage(3, v); break;
         }
         break;
+    case 0x9:
+        if (i386_ && port == 0x92) {
+            if ((v & 0x01) && !(port92_ & 0x01))
+                resetProcessor();
+            port92_ = v;
+        }
+        break;
     case 0xA: case 0xB: pic2_.write(port & 1, v); break;
     case 0xC: case 0xD: dma2_.write(port >> 1 & 0x0F, v); break;
     case 0xF:  // F8h-FFh are the 80287's own, used by the ESC instructions only
         if (port <= 0xF1) {  // F0h releases the processor after an error, F1h also resets the 80287
             fpuLatch_ = false;
-            cpu286_.holdBusy(false);
+            holdBusy(false);
         }
         if (port == 0xF1 && fpu_)
             fpu_->reset();

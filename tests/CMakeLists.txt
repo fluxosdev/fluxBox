@@ -2,9 +2,13 @@
 set(FLUXBOX_ROM_DIR "" CACHE PATH "Folder with IBM ROM images; enables the boot tests")
 set(FLUXBOX_CPU_VECTORS "" CACHE FILEPATH "Output of convert_vectors.py; enables the CPU vector test")
 set(FLUXBOX_286_VECTORS "" CACHE PATH "Folder with unpacked 80286 .MOO files from SingleStepTests; enables the 80286 vector test")
+set(FLUXBOX_386_VECTORS "" CACHE PATH "Folder with unpacked 80386 .MOO files from SingleStepTests; enables the 80386 vector test")
+set(FLUXBOX_TEST386 "" CACHE FILEPATH "test386.bin, assembled with POST_PORT 0x80; enables the test386 run")
+set(FLUXBOX_VGA_ROM "" CACHE FILEPATH "ROM of IBM's VGA; with FLUXBOX_ROM_DIR it enables the boot tests with a VGA")
 
 add_executable(unit_tests unit_tests.cpp)
 target_link_libraries(unit_tests PRIVATE fluxbox-ui)
+target_compile_definitions(unit_tests PRIVATE FLUXBOX_SEABIOS_DIR="${CMAKE_SOURCE_DIR}/third_party/seabios")
 add_test(NAME unit COMMAND unit_tests)
 
 add_executable(cpu_vectors cpu_vectors.cpp)
@@ -17,6 +21,12 @@ add_executable(cpu286_vectors cpu286_vectors.cpp)
 target_link_libraries(cpu286_vectors PRIVATE fluxbox-core)
 if(FLUXBOX_286_VECTORS)
     add_test(NAME cpu286-vectors COMMAND cpu286_vectors ${FLUXBOX_286_VECTORS})
+endif()
+
+add_executable(cpu386_vectors cpu386_vectors.cpp)
+target_link_libraries(cpu386_vectors PRIVATE fluxbox-core)
+if(FLUXBOX_386_VECTORS)
+    add_test(NAME cpu386-vectors COMMAND cpu386_vectors ${FLUXBOX_386_VECTORS})
 endif()
 
 add_executable(fluxbox-headless headless.cpp)
@@ -42,8 +52,29 @@ function(add_atlas_test name)
 endfunction()
 add_atlas_test(286-cga --286 --cga)
 add_atlas_test(286-fast --286 --fpu --mhz 25 --ram 4096 --mda --drives 2)
+add_atlas_test(386-cga --386 --bios atlas-286 --cga)
+add_atlas_test(386-fast --386 --bios atlas-286 --fpu --mhz 40 --ram 8192 --mda --drives 2)
 add_atlas_test(at-256k --at --bios atlas-at --ram 256 --mda --mouse 1)
 add_atlas_test(at-2048k --at --bios atlas-at --ram 2048 --cga)
+
+# SeaBIOS, from the repository as well, runs in 32-bit protected mode and starts the
+# VGA's ROM. Without disks it ends in an error message; then the machine warm-boots.
+function(add_seabios_test name)
+    expected_fpu(fpu ${ARGN})
+    add_test(NAME seabios-${name} COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/seabios
+        --386 --vga ${ARGN} "until=SeaBIOS (version@10" "until=No bootable device@20" expect-ram=639 ${fpu}
+        ctrl-alt-del wait=1 "until=No bootable device@20")
+    set_tests_properties(seabios-${name} PROPERTIES TIMEOUT 120)
+endfunction()
+add_seabios_test(1m-16mhz --ram 1024 --mhz 16)
+add_seabios_test(64m-40mhz --ram 65536 --mhz 40 --fpu --drives 2)
+add_seabios_test(no-floppy --ram 4096 --drives 0)
+
+# test386.asm (github.com/barotto/test386.asm) takes the place of the BIOS.
+if(FLUXBOX_TEST386)
+    add_test(NAME test386 COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/seabios
+        --386 --vga --ram 4096 --bios-file ${FLUXBOX_TEST386} wait=30 expect-post=FF)
+endif()
 
 # The floppy test boots its own disk (needs NASM). With GLaBIOS, which is in the
 # repository, it runs without any other ROM.
@@ -105,4 +136,9 @@ if(FLUXBOX_ROM_DIR)
     add_boot_test(at-1985-11-15-cga 640 --at --cga)
     add_boot_test(at-1985-11-15-ega 640 --at --ega --mouse 1 --serial 2)
     add_boot_test(286-ibm-bios 640 --286 --bios at-1985-11-15 --cga)
+    if(FLUXBOX_VGA_ROM)
+        add_boot_test(pc-1982-10-27-vga 256 --pc --bios pc-1982-10-27 --vga --video-bios ${FLUXBOX_VGA_ROM} --drives 0)
+        add_boot_test(xt-1982-11-08-vga 256 --xt --vga --video-bios ${FLUXBOX_VGA_ROM})
+        add_boot_test(at-1985-11-15-vga 640 --at --vga --video-bios ${FLUXBOX_VGA_ROM})
+    endif()
 endif()

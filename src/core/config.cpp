@@ -21,6 +21,7 @@ const std::vector<BiosInfo> &biosList()
         {BiosVersion::At1985Nov, MachineType::At5170, "at-1985-11-15", "11/15/85 (8 MHz model)", 256, 8192, 0, true, 8, 8},
         {BiosVersion::AtlasAt, MachineType::At5170, "atlas-at", "Atlas 286 0.91 (open source)", 256, 8192, 0, true, 8},
         {BiosVersion::Atlas286, MachineType::Generic286, "atlas-286", "Atlas 286 0.91 (open source)", 640, 8192, 0, true, 12},
+        {BiosVersion::SeaBios, MachineType::Generic386, "seabios", "SeaBIOS 1.16.3 (open source)", 1024, 65536, 0, true, 33},
     };
     return list;
 }
@@ -33,12 +34,18 @@ const BiosInfo &biosInfo(BiosVersion v)
 
 bool BiosInfo::fits(MachineType m) const
 {
-    return m == machine || (m == MachineType::Generic286 && machine == MachineType::At5170 && !isAtlas(version));
+    return m == machine || (m == MachineType::Generic286 && machine == MachineType::At5170 && !isAtlas(version))
+           || (m == MachineType::Generic386 && version == BiosVersion::Atlas286);
 }
 
 bool isAtlas(BiosVersion v) { return v == BiosVersion::AtlasAt || v == BiosVersion::Atlas286; }
 
-int MachineConfig::clockMhz() const { return cpuMhz ? cpuMhz : biosInfo(bios).mhz; }
+int MachineConfig::clockMhz() const
+{
+    if (cpuMhz)
+        return cpuMhz;
+    return biosInfo(is386() ? BiosVersion::SeaBios : bios).mhz;
+}
 
 BiosVersion defaultBios(MachineType machine)
 {
@@ -47,9 +54,10 @@ BiosVersion defaultBios(MachineType machine)
     case MachineType::Xt5160: return BiosVersion::Xt1982Nov;
     case MachineType::XtClone: return BiosVersion::GlaClone;
     case MachineType::At5170: return BiosVersion::At1985Nov;
-    case MachineType::Generic286: break;
+    case MachineType::Generic286: return BiosVersion::Atlas286;
+    case MachineType::Generic386: break;
     }
-    return BiosVersion::Atlas286;
+    return BiosVersion::SeaBios;
 }
 
 std::vector<int> ramSizes(BiosVersion bios)
@@ -57,7 +65,7 @@ std::vector<int> ramSizes(BiosVersion bios)
     const BiosInfo &info = biosInfo(bios);
     std::vector<int> sizes;
     if (info.mhz) {
-        for (int kb : {256, 512, 640, 1024, 2048, 3072, 4096, 8192})
+        for (int kb : {256, 512, 640, 1024, 2048, 3072, 4096, 8192, 16384, 32768, 65536})
             if (kb >= info.minRamKb && kb <= info.maxRamKb)
                 sizes.push_back(kb);
         return sizes;
@@ -78,6 +86,8 @@ std::vector<int> cpuSpeeds(MachineType machine, int maxMhz)
         speeds = {6, 8};
     else if (machine == MachineType::Generic286)
         speeds = {6, 8, 10, 12, 16, 20, 25};
+    else if (machine == MachineType::Generic386)
+        speeds = {16, 20, 25, 33, 40};
     std::erase_if(speeds, [maxMhz](int mhz) { return maxMhz && mhz > maxMhz; });
     return speeds;
 }
@@ -109,7 +119,7 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
     if (c.floppyDrives == 0 && (c.machine == MachineType::Xt5160 || c.machine == MachineType::XtClone))
         issues.push_back({true, "An XT needs at least one floppy drive: its power-on test "
                                 "always checks the diskette adapter."});
-    if (c.floppyDrives == 0 && c.isAt() && c.customBios.empty() && !isAtlas(c.bios))
+    if (c.floppyDrives == 0 && bios.machine == MachineType::At5170 && c.customBios.empty() && !isAtlas(c.bios))
         issues.push_back({true, "IBM's AT BIOS needs at least one floppy drive. Atlas can start without."});
     for (int i = 0; c.isAt() && c.customBios.empty() && i < std::min(c.floppyDrives, 2); ++i) {
         const FloppyType type = c.floppies[size_t(i)].type;
@@ -137,10 +147,14 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
         if (c.hasHardDisk())
             issues.push_back({false, "The 1981 PC BIOS revisions do not initialise adapter ROMs, so the "
                                      "hard disk will not be visible. Choose the 10/27/82 BIOS to use it."});
-        if (c.video == VideoType::Ega)
-            issues.push_back({true, "The 1981 PC BIOS revisions do not initialise adapter ROMs, which the EGA "
-                                    "needs to show a picture. Choose the 10/27/82 BIOS to use it."});
+        if (c.video == VideoType::Ega || c.video == VideoType::Vga)
+            issues.push_back({true, "The 1981 PC BIOS revisions do not initialise adapter ROMs, which the EGA and "
+                                    "VGA need to show a picture. Choose the 10/27/82 BIOS to use it."});
     }
+
+    if (c.customBios.empty() && c.bios == BiosVersion::SeaBios && c.video != VideoType::Ega && c.video != VideoType::Vga)
+        issues.push_back({true, "SeaBIOS leaves the screen to the BIOS on the video card, which MDA and CGA do not have. "
+                                "Choose VGA, EGA or another BIOS."});
 
     if (c.serial[0].type == SerialType::Mouse && c.serial[1].type == SerialType::Mouse)
         issues.push_back({true, "Only one serial port can have the mouse."});

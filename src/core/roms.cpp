@@ -4,6 +4,7 @@
 #include <array>
 #include <fstream>
 #include <iterator>
+#include <string_view>
 #include <system_error>
 
 namespace fb {
@@ -56,6 +57,10 @@ const KnownRom kKnownRoms[] = {
     {0xdc146448, 16384, "ega-reversed"},        // the same chip, read backwards
     {0x44fbe9d0, 65536, "atlas-at"},            // 0.91, IBM5170 build
     {0xb2de9923, 65536, "atlas-286"},           // 0.91, PB686 build
+    {0x9dfe9087, 131072, "seabios"},            // 1.16.3, fluxBox's build
+    {0x280b6a45, 32256, "seavgabios"},          // 1.16.3, fluxBox's build
+    {0x03b3f90d, 32768, "vga"},                 // PS/2 Display Adapter; the ROM starts at 2000h
+    {0x6c12d745, 24576, "vga"},                 // the same, without what comes before
 };
 
 bool readFile(const fs::path &path, Bytes &out)
@@ -69,11 +74,11 @@ bool readFile(const fs::path &path, Bytes &out)
 
 // Without the character ROM, fall back on the 8x8 font inside the BIOS
 // (F000:FA6E, characters 0-127), line-doubled for the MDA's 14-line cell.
-void fontFromBios(const Bytes &system, FontRom &font)
+void fontFromBios(const uint8_t *segmentF, FontRom &font)
 {
     font.fill(0);
     for (size_t ch = 0; ch < 128; ++ch) {
-        const uint8_t *glyph = &system[0xFA6E + ch * 8];
+        const uint8_t *glyph = segmentF + 0xFA6E + ch * 8;
         for (size_t y = 0; y < 8; ++y)
             font[0x1800 + ch * 8 + y] = font[0x1000 + ch * 8 + y] = glyph[y];
         for (size_t y = 0; y < 12; ++y) {
@@ -81,6 +86,21 @@ void fontFromBios(const Bytes &system, FontRom &font)
             font[(line & 8 ? 0x800 : 0) + ch * 8 + (line & 7)] = glyph[y * 8 / 12];
         }
     }
+}
+
+// Cuts an image down to the adapter ROM in it: dumps of IBM's chip have 8 KB of
+// something else first.
+bool trimVideoRom(Bytes &image)
+{
+    for (size_t at : {0x0000, 0x2000}) {
+        if (image.size() < at + 0x800 || image[at] != 0x55 || image[at + 1] != 0xAA)
+            continue;
+        const size_t size = std::min(size_t(image[at + 2]) * 512, image.size() - at);
+        image.erase(image.begin(), image.begin() + std::ptrdiff_t(at));
+        image.resize(size);
+        return size > 0 && size <= 0x8000;
+    }
+    return false;
 }
 
 } // namespace
@@ -116,7 +136,9 @@ void RomLibrary::scan(const fs::path &directory)
         if (!it->is_regular_file(fileEc))
             continue;
         const auto size = it->file_size(fileEc);
-        if (fileEc || (size != 4096 && size != 8192 && size != 16384 && size != 32768 && size != 65536))
+        const bool known = std::any_of(std::begin(kKnownRoms), std::end(kKnownRoms),
+                                       [size](const KnownRom &rom) { return rom.size == size; });
+        if (fileEc || !known)
             continue;
         Bytes data;
         if (!readFile(it->path(), data) || data.size() != size)
@@ -137,8 +159,9 @@ const Bytes *RomLibrary::find(const std::string &id) const
 SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
 {
     SystemRoms out;
-    out.system.assign(0x10000, 0xFF);
-    out.present.assign(8, false);
+    const size_t space = config.is386() ? 0x20000 : 0x10000;
+    out.system.assign(space, 0xFF);
+    out.present.assign(space / 0x2000, false);
 
     auto place = [&out](const Bytes &rom, size_t offset) {
         std::copy(rom.begin(), rom.end(), out.system.begin() + std::ptrdiff_t(offset));
@@ -170,10 +193,19 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
     const BiosInfo &bios = biosInfo(config.bios);
     if (!config.customBios.empty()) {
         Bytes data;
-        if (!readFile(config.customBios, data) || data.empty() || data.size() > 0x10000)
-            out.missing.push_back("Custom BIOS image (must exist and be at most 64 KB)");
+        if (!readFile(config.customBios, data) || data.empty() || data.size() > space) {
+            out.missing.push_back("Custom BIOS image (must exist and be at most " + std::to_string(space / 1024) + " KB)");
+        } else {
+            place(data, space - data.size());
+            const std::string_view name = "SeaBIOS";
+            out.shadow = config.is386() && std::search(data.begin(), data.end(), name.begin(), name.end()) != data.end();
+        }
+    } else if (config.bios == BiosVersion::SeaBios) {
+        if (const Bytes *rom = library.find(bios.key))
+            place(*rom, 0);
         else
-            place(data, 0x10000 - data.size());
+            out.missing.push_back("SeaBIOS (the seabios folder that comes with fluxBox)");
+        out.shadow = true;
     } else if (config.bios == BiosVersion::GlaPc || config.bios == BiosVersion::GlaXt
                || config.bios == BiosVersion::GlaClone) {
         if (const Bytes *rom = library.find(bios.key))
@@ -185,7 +217,7 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
             placeBasic("basic-1.00");
     } else if (isAtlas(config.bios)) {
         if (const Bytes *rom = library.find(bios.key))
-            place(*rom, 0);
+            place(*rom, space - rom->size());
         else
             out.missing.push_back("Atlas 286 (the atlas286 folder that comes with fluxBox)");
     } else if (config.isAt()) {
@@ -244,12 +276,25 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
             out.missing.push_back("IBM Enhanced Graphics Adapter BIOS (6277356)");
         }
         // The card draws text with the fonts in that ROM.
+    } else if (config.video == VideoType::Vga) {
+        if (!config.customVideoBios.empty()) {
+            if (!readFile(config.customVideoBios, out.video) || !trimVideoRom(out.video))
+                out.missing.push_back("Custom VGA BIOS image (must exist and hold an adapter ROM of up to 32 KB)");
+        } else if (const Bytes *rom = library.find(config.is386() ? "seavgabios" : "vga")) {
+            out.video = *rom;
+            trimVideoRom(out.video);
+        } else if (config.is386()) {
+            out.missing.push_back("SeaVGABIOS (the seabios folder that comes with fluxBox)");
+        } else {
+            // SeaVGABIOS is written for the 80386.
+            out.missing.push_back("IBM PS/2 Display Adapter BIOS, the VGA's (or choose another VGA BIOS)");
+        }
     } else if (const Bytes *font = library.find("font")) {
         std::copy(font->begin(), font->end(), out.font.begin());
     } else if (out.ok()) {
         out.warnings.push_back("The IBM character ROM (5788005) was not found; using the BIOS's "
                                "built-in font, which only has characters 0-127.");
-        fontFromBios(out.system, out.font);
+        fontFromBios(out.segmentF(), out.font);
     }
 
     if (config.hasHardDisk() && !config.isAt()) {

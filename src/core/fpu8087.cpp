@@ -2,7 +2,8 @@
 
 #include <algorithm>
 #include <bit>
-#include <cstring>
+#include <compare>
+#include <utility>
 
 namespace fb {
 
@@ -237,6 +238,26 @@ struct Fpu::Wide {
     static Wide pi() { Wide w = arcTangentOf(8); w.exponent += 2; return w; }
     static Wide halfPi() { Wide w = arcTangentOf(8); w.exponent += 1; return w; }
 
+    // Takes x to within a quarter turn of zero and returns the quarter turns taken off.
+    static int64_t sineAndCosine(Wide x, Wide &sine, Wide &cosine)
+    {
+        const int64_t turns = (x / halfPi()).nearestInteger();
+        if (turns)
+            x = x - integer(turns) * halfPi();
+        // Both together: each term is the last one times x / k.
+        Wide term = x;
+        sine = x;
+        cosine = integer(1);
+        for (uint32_t k = 2; !x.zero(); ++k) {
+            term = term * x / k;
+            if (term.negligible(k & 1 ? sine : cosine))
+                break;
+            Wide &sum = k & 1 ? sine : cosine;
+            sum = k >> 1 & 1 ? sum - term : sum + term;
+        }
+        return turns;
+    }
+
     static const Wide &ln2()
     {
         static const Wide w = [] { Wide v = oddSeries(integer(1) / integer(3), false); ++v.exponent; return v; }();
@@ -250,10 +271,10 @@ struct Fpu::Wide {
         ++v.exponent;
         return v / ln2();
     }
-    int64_t nearestInteger() const  // for magnitudes below 2^62
+    int64_t nearestInteger() const  // for magnitudes below 2^63
     {
         if (zero() || exponent < -1) return 0;
-        const int64_t v = int64_t((m.hi >> (62 - exponent)) + 1) >> 1;
+        const int64_t v = int64_t(((m.hi >> (62 - exponent)) + 1) >> 1);
         return negative ? -v : v;
     }
 };
@@ -385,10 +406,18 @@ bool Fpu::fetch(int i, Reg &out)
     const size_t n = size_t(top_ + i) & 7;
     if (empty_[n]) {
         out = kIndefinite;
-        return masked(I);
+        return stackFault(false);
     }
     out = reg_[n];
     return true;
+}
+
+// An invalid operation caused by a full or empty stack, which only the 387 tells apart.
+bool Fpu::stackFault(bool overflow)
+{
+    if (is387())
+        sw_ = uint16_t((sw_ & ~0x0200) | 0x40 | (overflow ? 0x0200 : 0));
+    return masked(I);
 }
 
 void Fpu::set(int i, const Reg &r)
@@ -401,7 +430,7 @@ void Fpu::set(int i, const Reg &r)
 bool Fpu::push(const Reg &r)
 {
     const bool full = !empty_[size_t(top_ - 1) & 7];
-    if (full && !masked(I))
+    if (full && !stackFault(true))
         return false;
     top_ = (top_ - 1) & 7;
     set(0, full ? kIndefinite : r);
@@ -414,7 +443,7 @@ bool Fpu::roomForSecond()
 {
     if (empty_[size_t(top_ - 1) & 7])
         return true;
-    if (masked(I)) {
+    if (stackFault(true)) {
         set(0, kIndefinite);
         push(kIndefinite);
     }
@@ -430,6 +459,17 @@ void Fpu::pop()
 void Fpu::setCodes(int c3, int c2, int c0)
 {
     sw_ = uint16_t((sw_ & ~0x4500) | c3 << 14 | c2 << 10 | c0 << 8);
+}
+
+// Passes a NaN on as a result. Before the 387 every NaN signals an invalid
+// operation; the 387 has quiet ones, and turns the others into them.
+bool Fpu::propagate(Reg &nan)
+{
+    if (!is387())
+        return masked(I);
+    const bool quiet = nan.sig >> 62 & 1;
+    nan.sig |= uint64_t(3) << 62;
+    return quiet || masked(I);
 }
 
 bool Fpu::invalid(Reg &out)
@@ -456,6 +496,7 @@ bool Fpu::loadReal(const uint8_t *data, int size, Reg &out)
     const uint64_t bits = v << (63 - fraction) & ~kTop;
     if (e == maxExponent) {
         out = {kTop | bits, uint16_t(sign | kMaxExponent)};
+        return !is387() || !bits || propagate(out);
     } else if (e) {
         out = {kTop | bits, uint16_t(sign | (e - maxExponent / 2 + kBias))};
     } else if (!bits) {
@@ -484,7 +525,10 @@ bool Fpu::storeReal(uint8_t *data, int size, const Reg &r)
     if (n.kind == Num::Infinite) {
         v = infinity;
     } else if (n.kind == Num::Nan) {
-        const uint64_t bits = r.sig << 1 >> (64 - fraction);
+        Reg nan = r;
+        if (is387() && !propagate(nan))
+            return false;
+        const uint64_t bits = nan.sig << 1 >> (64 - fraction);
         v = infinity | (bits ? bits : 1);
     } else if (n.kind == Num::Finite) {
         const int exponent = n.exponent - kBias + maxExponent / 2;
@@ -548,7 +592,7 @@ Fpu::Reg Fpu::fromBcd(const uint8_t *data)
     return r;
 }
 
-// Unlike FRNDINT and FIST, this always rounds to the nearest integer, halves away from zero.
+// Before the 387 this ignores the rounding mode and rounds to the nearest integer, halves away from zero.
 bool Fpu::storeBcd(uint8_t *data, const Reg &r)
 {
     const Num n = unpack(r);
@@ -557,7 +601,7 @@ bool Fpu::storeBcd(uint8_t *data, const Reg &r)
     if (!bad && n.kind == Num::Finite) {
         const U128 bits = shiftRight({n.sig, 0}, kBias + 63 - n.exponent, true);
         rest = bits.lo;
-        v = bits.hi + (rest >> 63);
+        v = bits.hi + (is387() ? uint64_t(roundUp(n.negative, bits.hi & 1, rest)) : rest >> 63);
         bad = v > 999999999999999999;
     }
     if (bad) {
@@ -588,7 +632,9 @@ bool Fpu::operandsValid(const Num &a, const Num &b, const Reg &ra, const Reg &rb
     if (a.kind == Num::Nan || b.kind == Num::Nan) {
         done = true;
         out = b.kind != Num::Nan || (a.kind == Num::Nan && ra.sig >= rb.sig) ? ra : rb;
-        return masked(I);
+        // One signalling operand is enough, whichever is passed on.
+        const bool signals = is387() && ((a.kind == Num::Nan && !(ra.sig >> 62 & 1)) || (b.kind == Num::Nan && !(rb.sig >> 62 & 1)));
+        return propagate(out) && (!signals || masked(I));
     }
     return !(a.denormal || b.denormal) || masked(D);
 }
@@ -723,14 +769,15 @@ bool Fpu::divide(const Num &a, const Num &b, Reg &out)
 }
 
 // Sets the condition codes; false when an unmasked exception ends the instruction.
-bool Fpu::compare(const Reg &ra, const Reg &rb)
+bool Fpu::compare(const Reg &ra, const Reg &rb, bool quiet)
 {
     const Num a = unpack(ra), b = unpack(rb);
     const bool aInfinite = a.kind == Num::Infinite, bInfinite = b.kind == Num::Infinite;
     // Projective infinity has no sign and no order; it only equals itself.
     if (a.kind == Num::Nan || b.kind == Num::Nan || (!affine() && aInfinite != bInfinite)) {
         setCodes(1, 1, 1);
-        return masked(I);
+        auto signals = [](const Num &n, const Reg &r) { return n.kind == Num::Nan && !(r.sig >> 62 & 1); };
+        return (quiet && !signals(a, ra) && !signals(b, rb)) || masked(I);
     }
     int order;
     if ((a.kind == Num::Zero && b.kind == Num::Zero) || (!affine() && aInfinite)) {
@@ -757,7 +804,7 @@ void Fpu::squareRoot()
         return;
     const Num n = unpack(r);
     if (n.kind == Num::Nan) {
-        if (masked(I))
+        if (propagate(r))
             set(0, r);
         return;
     }
@@ -792,7 +839,8 @@ void Fpu::squareRoot()
     set(0, pack(false, (e - odd) / 2 + kBias, root, below, precision()));
 }
 
-void Fpu::remainder()
+// FPREM, or FPREM1, whose quotient is rounded to the nearest integer.
+void Fpu::remainder(bool nearest)
 {
     clocks_ = 125;
     Reg ra, rb, out;
@@ -833,13 +881,25 @@ void Fpu::remainder()
                 quotient |= 1;
             }
         }
+        bool negative = a.negative;
+        if (nearest && !partial && (rest > b.sig - rest || (rest == b.sig - rest && (quotient & 1)))) {
+            rest = b.sig - rest;
+            ++quotient;
+            negative = !negative;
+        }
         if (rest) {
             const int shift = std::countl_zero(rest);
-            out = pack(a.negative, a.exponent - (steps - 1) - shift, rest << shift, 0);
+            out = pack(negative, a.exponent - (steps - 1) - shift, rest << shift, 0);
         } else {
             out = {0, uint16_t(ra.se & 0x8000)};
         }
         set(0, out);
+    } else if (nearest && a.kind == Num::Finite && b.kind == Num::Finite && distance == -1 && a.sig > b.sig) {
+        // More than half of the divisor, so the nearest quotient is 1.
+        const uint64_t rest = b.sig * 2 - a.sig;
+        const int shift = std::countl_zero(rest);
+        quotient = 1;
+        set(0, pack(!a.negative, a.exponent - shift, rest << shift, 0));
     }
     if (partial) {
         sw_ |= 0x0400;
@@ -857,7 +917,7 @@ void Fpu::roundToInteger()
         return;
     const Num n = unpack(r);
     if (n.kind == Num::Nan) {
-        if (masked(I))
+        if (propagate(r))
             set(0, r);
         return;
     }
@@ -917,9 +977,14 @@ void Fpu::extract()
     if (!roomForSecond())
         return;
     const Num n = unpack(r);
-    if ((n.kind == Num::Nan && !masked(I)) || (n.denormal && !masked(D)))
+    if ((n.kind == Num::Nan && !propagate(r)) || (n.denormal && !masked(D)))
         return;
     Reg exponent = r, significand = r;
+    if (is387() && n.kind == Num::Zero) {
+        if (!masked(Z))
+            return;
+        exponent = {kTop, 0xFFFF};
+    }
     if (n.kind == Num::Finite) {
         exponent = fromInteger(n.exponent - kBias);
         significand = {n.sig, uint16_t((r.se & 0x8000) | kBias)};
@@ -952,8 +1017,8 @@ void Fpu::examine()
 // Transcendental functions
 // ---------------------------------------------------------------------------
 
-// Intel only defines the first four for part of the number line. Outside it they
-// return the mathematical result where there is one.
+// Before the 387, Intel only defines the first four for part of the number line.
+// Outside it they return the mathematical result where there is one.
 
 void Fpu::tangent()
 {
@@ -964,28 +1029,68 @@ void Fpu::tangent()
     if (!roomForSecond())
         return;
     const Num n = unpack(r);
-    if ((n.kind == Num::Nan && !masked(I)) || (n.denormal && !masked(D)))
+    if (outOfRange(n))
+        return;
+    if ((n.kind == Num::Nan && !propagate(r)) || (n.denormal && !masked(D)))
         return;
     if (n.kind == Num::Infinite && !invalid(r))
         return;
     if (n.kind == Num::Finite && n.exponent < kBias + 61) {
-        Wide x = Wide::from(n);
-        const int64_t turns = (x / Wide::halfPi()).nearestInteger();
-        if (turns)
-            x = x - Wide::integer(turns) * Wide::halfPi();
-        // Sine and cosine together: each term is the last one times x / k.
-        Wide sine = x, cosine = Wide::integer(1), term = x;
-        for (uint32_t k = 2; !x.zero(); ++k) {
-            term = term * x / k;
-            if (term.negligible(k & 1 ? sine : cosine))
-                break;
-            Wide &sum = k & 1 ? sine : cosine;
-            sum = k >> 1 & 1 ? sum - term : sum + term;
-        }
+        Wide sine, cosine;
+        const int64_t turns = Wide::sineAndCosine(Wide::from(n), sine, cosine);
         r = pack(turns & 1 ? -(cosine / sine) : sine / cosine);
     }
     set(0, r);
     push(n.kind == Num::Finite || n.kind == Num::Zero ? kOne : r);
+}
+
+// The 387 leaves arguments of 2^63 and more alone and says so in C2.
+bool Fpu::outOfRange(const Num &n)
+{
+    if (!is387())
+        return false;
+    const bool tooLarge = n.kind == Num::Finite && n.exponent >= kBias + 63;
+    sw_ = uint16_t((sw_ & ~0x0400) | (tooLarge ? 0x0400 : 0));
+    return tooLarge;
+}
+
+// FSIN, FCOS and, for both at once, FSINCOS.
+void Fpu::sineCosine(bool wantSine, bool wantCosine)
+{
+    clocks_ = 500;
+    Reg r;
+    if (!fetch(0, r))
+        return;
+    const bool both = wantSine && wantCosine;
+    if (both && !roomForSecond())
+        return;
+    const Num n = unpack(r);
+    if (outOfRange(n) || (n.kind == Num::Nan && !propagate(r)) || (n.denormal && !masked(D)))
+        return;
+    if (n.kind == Num::Infinite && !invalid(r))
+        return;
+    Reg first = r, second = r;
+    if (n.kind == Num::Zero) {
+        second = kOne;
+    } else if (n.kind == Num::Finite) {
+        Wide sine, cosine;
+        const int64_t turns = Wide::sineAndCosine(Wide::from(n), sine, cosine);
+        if (turns & 1) {
+            std::swap(sine, cosine);
+            cosine = -cosine;
+        }
+        if (turns & 2) {
+            sine = -sine;
+            cosine = -cosine;
+        }
+        if (wantSine)
+            first = pack(sine);
+        if (wantCosine)
+            second = pack(cosine);
+    }
+    set(0, wantSine ? first : second);
+    if (both)
+        push(second);
 }
 
 // ST(1) = arctan(ST(1) / ST), then pops.
@@ -1039,7 +1144,7 @@ void Fpu::power()
         return;
     const Num n = unpack(r);
     if (n.kind == Num::Nan) {
-        if (masked(I))
+        if (propagate(r))
             set(0, r);
         return;
     }
@@ -1127,7 +1232,7 @@ void Fpu::logarithm(bool plusOne)
 
 void Fpu::reset()
 {
-    protectedMode_ = false;
+    protectedMode_ = wide_ = false;
     reg_ = {};
     busy_ = 0;
     initialize();
@@ -1162,9 +1267,21 @@ uint16_t Fpu::tagWord() const
     return tags;
 }
 
-// 14 bytes. In real mode the addresses are 20-bit ones, next to the opcode.
+// 14 bytes, or 28 with 32-bit operands. In real mode the addresses are linear ones,
+// next to the opcode.
 void Fpu::storeEnvironment(uint8_t *data) const
 {
+    const uint32_t code = (uint32_t(at_.cs) << 4) + at_.ip, operand = (uint32_t(at_.segment) << 4) + at_.offset;
+    if (wide_) {
+        putBytes(data, 4, 0xFFFF0000 | cw_);
+        putBytes(data + 4, 4, 0xFFFF0000 | statusWord());
+        putBytes(data + 8, 4, 0xFFFF0000 | tagWord());
+        putBytes(data + 12, 4, protectedMode_ ? at_.ip : code & 0xFFFF);
+        putBytes(data + 16, 4, protectedMode_ ? uint32_t(opcode_) << 16 | at_.cs : (code >> 4 & 0x0FFFF000) | opcode_);
+        putBytes(data + 20, 4, protectedMode_ ? at_.offset : operand & 0xFFFF);
+        putBytes(data + 24, 4, protectedMode_ ? at_.segment : operand >> 4 & 0x0FFFF000);
+        return;
+    }
     put16(data, cw_);
     put16(data + 2, statusWord());
     put16(data + 4, tagWord());
@@ -1175,7 +1292,6 @@ void Fpu::storeEnvironment(uint8_t *data) const
         put16(data + 12, at_.segment);
         return;
     }
-    const unsigned code = (at_.cs << 4) + at_.ip, operand = (at_.segment << 4) + at_.offset;
     put16(data + 6, code);
     put16(data + 8, (code >> 4 & 0xF000) | opcode_);
     put16(data + 10, operand);
@@ -1184,13 +1300,25 @@ void Fpu::storeEnvironment(uint8_t *data) const
 
 void Fpu::loadEnvironment(const uint8_t *data)
 {
+    const int step = wide_ ? 4 : 2;
     cw_ = get16(data);
-    const uint16_t status = get16(data + 2);
-    sw_ = status & 0x473F;
+    const uint16_t status = get16(data + step);
+    sw_ = status & (is387() ? 0x477F : 0x473F);
     top_ = status >> 11 & 7;
-    const uint16_t tags = get16(data + 4);
+    const uint16_t tags = get16(data + 2 * step);
     for (size_t i = 0; i < 8; ++i)
         empty_[i] = (tags >> i * 2 & 3) == 3;
+    if (wide_) {
+        auto dword = [data](int at) { return uint32_t(getBytes(data + at, 4)); };
+        const uint32_t code = dword(16), segment = dword(24);
+        opcode_ = uint16_t((protectedMode_ ? code >> 16 : code) & 0x07FF);
+        if (protectedMode_)
+            at_ = {uint16_t(code), dword(12), uint16_t(segment), dword(20)};
+        else  // linear addresses, kept as an offset from segment 0
+            at_ = {0, (code & 0x0FFFF000) << 4 | (dword(12) & 0xFFFF), 0,
+                   (segment & 0x0FFFF000) << 4 | (dword(20) & 0xFFFF)};
+        return;
+    }
     at_ = {get16(data + 8), get16(data + 6), get16(data + 12), get16(data + 10)};
     if (!protectedMode_) {
         opcode_ = at_.cs & 0x07FF;
@@ -1203,10 +1331,11 @@ void Fpu::loadEnvironment(const uint8_t *data)
 // Instructions
 // ---------------------------------------------------------------------------
 
-Fpu::Operand Fpu::operand(unsigned opcode)
+Fpu::Operand Fpu::operand(unsigned opcode, bool wide)
 {
     if ((opcode & 0xC0) == 0xC0)
         return {};
+    const int environment = wide ? 28 : 14;
     const unsigned form = opcode >> 3 & 7;
     const bool write = form & 2;  // of the load and store groups: FST and FSTP
     switch (opcode >> 8) {
@@ -1216,7 +1345,7 @@ Fpu::Operand Fpu::operand(unsigned opcode)
     case 1:
         switch (form) {
         case 0: case 2: case 3: return {4, write};
-        case 4: case 6: return {14, write};
+        case 4: case 6: return {environment, write};
         case 5: case 7: return {2, write};
         default: return {};
         }
@@ -1229,7 +1358,7 @@ Fpu::Operand Fpu::operand(unsigned opcode)
     case 5:
         switch (form) {
         case 0: case 2: case 3: return {8, write};
-        case 4: case 6: return {94, write};
+        case 4: case 6: return {environment + 80, write};
         case 7: return {2, true};
         default: return {};
         }
@@ -1258,6 +1387,10 @@ bool Fpu::execute(unsigned opcode, uint8_t *data, const Pointers &at)
     const bool control = memory ? (group == 1 && form >= 4) || (group == 5 && form >= 4)
                                 : !synchronizes(opcode);
     clocks_ = 0;
+    if (is387()) {
+        protectedMode_ = at.protectedMode;
+        wide_ = at.wide;
+    }
     if (!control) {
         opcode_ = uint16_t(opcode);
         at_.cs = at.cs;
@@ -1275,14 +1408,14 @@ bool Fpu::execute(unsigned opcode, uint8_t *data, const Pointers &at)
     // Control instructions take little time, and software reads the status word
     // right after some of them, so they never leave the busy bit set.
     if (!control)
-        busy_ += clocks_ * numerator_ / denominator_;
+        busy_ += clocks_ * numerator_ / denominator_ / (is387() ? 3 : 1);  // the 387 is about that much quicker
     return store;
 }
 
 bool Fpu::executeMemory(unsigned opcode, uint8_t *data)
 {
     const unsigned group = opcode >> 8, form = opcode >> 3 & 7;
-    const int size = operand(opcode).size;
+    const int size = operand(opcode, wide_).size, environment = wide_ ? 28 : 14;
     Reg r, top;
 
     if (!(group & 1)) {  // arithmetic with a real or an integer
@@ -1291,7 +1424,7 @@ bool Fpu::executeMemory(unsigned opcode, uint8_t *data)
         static const int integerClocks[8] = {120, 130, 80, 82, 120, 120, 230, 230};
         clocks_ = (integer ? integerClocks : realClocks)[form] + (group == 4 ? 5 : 0);
         if (empty_[size_t(top_)]) {
-            const bool proceed = masked(I);
+            const bool proceed = stackFault(false);
             if (form == 2 || form == 3)
                 setCodes(1, 1, 1);
             else if (proceed)
@@ -1319,14 +1452,14 @@ bool Fpu::executeMemory(unsigned opcode, uint8_t *data)
         if (form == 4) {
             loadEnvironment(data);
             for (int i = 0; state && i < 8; ++i)
-                loadReal(data + 14 + i * 10, 10, reg_[size_t(top_ + i) & 7]);
+                loadReal(data + environment + i * 10, 10, reg_[size_t(top_ + i) & 7]);
             return true;
         }
         if (form == 6) {
             storeEnvironment(data);
             if (state) {
                 for (int i = 0; i < 8; ++i)
-                    storeReal(data + 14 + i * 10, 10, st(i));
+                    storeReal(data + environment + i * 10, 10, st(i));
                 initialize();
             } else {
                 cw_ |= 0x3F;  // so that a handler can compute without being interrupted
@@ -1424,6 +1557,20 @@ void Fpu::executeRegister(unsigned opcode)
         }
         return;
     }
+    if (is387() && (opcode == 0x2E9 || (group == 5 && (form == 4 || form == 5)))) {  // FUCOMPP, FUCOM and FUCOMP
+        clocks_ = 72;
+        if (!fetch(0, a) || !fetch(i, b)) {
+            setCodes(1, 1, 1);
+            return;
+        }
+        if (!compare(a, b, true))
+            return;
+        if (group == 2 || form == 5)
+            pop();
+        if (group == 2)
+            pop();
+        return;
+    }
     if (group == 2 || opcode == 0x7E0)
         return;  // undefined, and FNSTSW AX, which the processor completes
 
@@ -1501,13 +1648,17 @@ void Fpu::executeRegister(unsigned opcode)
     case 0xF2: tangent(); break;
     case 0xF3: arcTangent(); break;
     case 0xF4: extract(); break;
+    case 0xF5: if (is387()) remainder(true); break;
     case 0xF6: clocks_ = 9; top_ = (top_ - 1) & 7; break;
     case 0xF7: clocks_ = 9; top_ = (top_ + 1) & 7; break;
-    case 0xF8: remainder(); break;
+    case 0xF8: remainder(false); break;
     case 0xF9: logarithm(true); break;
     case 0xFA: squareRoot(); break;
+    case 0xFB: if (is387()) sineCosine(true, true); break;
     case 0xFC: roundToInteger(); break;
     case 0xFD: scale(); break;
+    case 0xFE: if (is387()) sineCosine(true, false); break;
+    case 0xFF: if (is387()) sineCosine(false, true); break;
     default: break;
     }
 }

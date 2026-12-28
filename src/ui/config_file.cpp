@@ -29,8 +29,8 @@ std::filesystem::path resolvedPath(const QJsonValue &value, const QDir &base)
 }
 
 // Names used in configuration files, by enumerator.
-constexpr const char *kMachines[] = {"pc", "xt", "xt-clone", "at", "286"};
-constexpr const char *kVideo[] = {"mda", "cga", "ega"};
+constexpr const char *kMachines[] = {"pc", "xt", "xt-clone", "at", "286", "386"};
+constexpr const char *kVideo[] = {"mda", "cga", "ega", "vga"};
 constexpr const char *kFloppyTypes[] = {"", "360K", "1.2M", "720K", "1.44M"};
 constexpr const char *kSerial[] = {"none", "open", "mouse", "file"};
 

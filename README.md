@@ -1,30 +1,30 @@
 # fluxBox
 
-A low-level emulator of the 1981 IBM PC (5150), the 1983 IBM PC/XT (5160), the 1984 IBM PC/AT (5170) and generic XT
-and 286 clones, written in C++ with Qt 6.
+A low-level emulator of the 1981 IBM PC (5150), the 1983 IBM PC/XT (5160), the 1984 IBM PC/AT (5170) and generic XT,
+286 and 386 clones, written in C++ with Qt 6.
 
 fluxBox emulates the chips and runs a real BIOS on them, either IBM's or an open-source one:
 [GLaBIOS](https://glabios.org) for the PC and XT, [Atlas 286](https://barelybooting.com/atlas286/) for the 286
-machines. No BIOS call is intercepted or replaced.
+machines, [SeaBIOS](https://www.seabios.org) for the 386. No BIOS call is intercepted or replaced.
 
-| Part | PC, PC/XT and XT clone | PC/AT and generic 286 |
+| Part | PC, PC/XT and XT clone | PC/AT, generic 286 and generic 386 |
 | --- | --- | --- |
-| CPU | Intel 8088 at 4.77 MHz, with undocumented opcodes and a prefetch queue timing model | Intel 80286 with real and protected mode, 6 or 8 MHz on the AT, 6 to 25 MHz on the generic 286 |
-| Math coprocessor | Optional Intel 8087, with its interrupt wired to the NMI | Optional Intel 80287 at two thirds of the processor's clock, with IRQ 13 |
+| CPU | Intel 8088 at 4.77 MHz, with undocumented opcodes and a prefetch queue timing model | Intel 80286 with real and protected mode, 6 or 8 MHz on the AT, 6 to 25 MHz on the generic 286; Intel 80386DX with paging and virtual 8086 mode, 16 to 40 MHz |
+| Math coprocessor | Optional Intel 8087, with its interrupt wired to the NMI | Optional Intel 80287 at two thirds of the processor's clock, or 80387 on the 386, with IRQ 13 |
 | System board | 8259 interrupt controller, 8253 timer, 8237 DMA, 8255 ports, DIP switches, PC speaker | Two 8259s, 8254 timer, two 8237s, 8042 keyboard controller, MC146818 clock and CMOS memory, PC speaker |
 | Floppy | NEC 765 adapter, up to two drives, 160K to 720K `.img` files | The same with 360K, 1.2M, 720K and 1.44M drives |
 | Hard disk | IBM (Xebec) Fixed Disk Adapter, up to two `.img` disks of up to 136 MB | AT fixed disk controller with IDE commands, up to two `.img` disks of up to 528 MB |
-| Memory | 16 to 640 KB on the PC, 64 to 640 KB on the PC/XT | 256 KB to 8 MB |
+| Memory | 16 to 640 KB on the PC, 64 to 640 KB on the PC/XT | 256 KB to 8 MB, up to 64 MB on the 386 |
 
 Every machine can have:
 
 | Part | Emulation |
 | --- | --- |
-| Display | MDA or CGA, both driven by a 6845 stepped one character at a time, or EGA with 256 KB on an Enhanced Color Display |
+| Display | MDA or CGA, both driven by a 6845 stepped one character at a time, EGA with 256 KB on an Enhanced Color Display, or VGA with 256 KB |
 | Serial ports | COM1 and COM2 (8250), with a Microsoft serial mouse, a file that records the output, or nothing connected |
 
-Not emulated: joysticks, cassette storage, CGA snow and CGA composite colour. Serial ports cannot be connected to the
-host's ports or to a network.
+Not emulated: joysticks, cassette storage, CGA snow, CGA composite colour, Super VGA modes and the 386's breakpoint
+registers. Serial ports cannot be connected to the host's ports or to a network.
 
 ## ROM images
 
@@ -32,10 +32,11 @@ IBM's ROMs are copyrighted and not included. Put your copies in a `roms` folder 
 folder under **Configuration > Settings > ROMs**. An installed 86Box ROM set is found automatically. Files are
 recognised by their contents, so names do not matter.
 
-To start without IBM's ROMs, choose **GLaBIOS** or **Atlas 286** under **Configuration > Settings > BIOS**. Both
-come with fluxBox and boot from a disk. The **Generic XT clone** and **Generic 286 PC** need no IBM ROM to
-start. Some options still do: Cassette BASIC, a hard disk in a PC or XT, and the EGA, for which the package has no
-open-source BIOS. The generic 286 can also run IBM's AT BIOSes.
+To start without IBM's ROMs, choose **GLaBIOS**, **Atlas 286** or **SeaBIOS** under **Configuration > Settings >
+BIOS**. All come with fluxBox and boot from a disk. The **Generic XT clone**, **Generic 286 PC** and **Generic 386 PC**
+need no IBM ROM to start. Some options still do: Cassette BASIC, a hard disk in a PC or XT, the EGA, and the VGA in
+anything but the 386, because the open-source VGA BIOS needs that processor. The generic 286 can also run IBM's AT
+BIOSes.
 
 | Needed for | ROMs |
 | --- | --- |
@@ -44,12 +45,16 @@ open-source BIOS. The generic 286 can also run IBM's AT BIOSes.
 | IBM PC/AT | BIOS of 01/10/84, 06/10/85 or 11/15/85 (two chips, U27 and U47) |
 | Hard disks in the PC and XT | Fixed Disk Adapter BIOS 62X0822 |
 | EGA | Enhanced Graphics Adapter BIOS 6277356 |
+| VGA, except in the 386 | BIOS of the IBM PS/2 Display Adapter (8-bit ISA card) |
 | Correct font on MDA and CGA | Character ROM 5788005 |
 
 GLaBIOS 0.8.0 is copyright 640KB and contributors, under the GNU GPL v3. Its licence, notices and source are in
 [third_party/glabios](third_party/glabios), and in the `glabios` folder of every package.
 Atlas 286 0.91 is copyright Tony Atkins, under the MIT licence, in [third_party/atlas286](third_party/atlas286) and the
 `atlas286` folder. It is a preview release.
+SeaBIOS 1.16.3 is copyright Kevin O'Connor and contributors, under the GNU LGPL v3. fluxBox has a build of its own with
+a few changes for a board without PCI. The source, the changes and how to build it are in
+[third_party/seabios](third_party/seabios) and the `seabios` folder.
 
 ## Using it
 
@@ -68,21 +73,30 @@ machine's picture to capture the mouse; Ctrl+F11 or the middle button releases i
 
 ### Math coprocessor
 
-Tick **Coprocessor** on the first page of the settings to fit an 8087, or an 80287 in the PC/AT and generic 286.
-fluxBox sets the DIP switch or the CMOS memory to match. Only programs written for a coprocessor get faster.
+Tick **Coprocessor** on the first page of the settings to fit an 8087, an 80287 in the PC/AT and generic 286,
+or an 80387 in the generic 386. fluxBox sets the DIP switch or the CMOS memory to match. Only programs written for a
+coprocessor get faster.
 
-It is calculated in software with the full 80-bit precision, and behaves like Intel's chips before the 387: for
-example, it has no `FSIN`, and infinity has no sign until a program selects affine mode. Results are rounded correctly,
-so the last digit of a logarithm or tangent can differ from the real chip's.
+It is calculated in software with the full 80-bit precision. The 8087 and 80287 behave like Intel's chips before the
+387: for example, they have no `FSIN`, and infinity has no sign until a program selects affine mode. Results are
+rounded correctly, so the last digit of a logarithm or tangent can differ from the real chip's.
 
-### PC/AT and generic 286
+### PC/AT and the 286 and 386 clones
 
 - fluxBox writes the drives, memory and display you chose into the CMOS memory at every power-on, and sets the clock
   from the host, so IBM's setup disk is not needed. The CMOS memory is kept in a `.nvr` file next to a saved
   configuration.
 - IBM's BIOSes of 06/10/85 and 11/15/85 measure the processor's speed and refuse to run above 6 and 8 MHz.
 - 720K drives need the 06/10/85 BIOS or later and 1.44M drives the 11/15/85 one. Atlas 286 supports all types.
-- With Atlas 286, Del enters its setup and F10 the boot menu.
+- With Atlas 286, Del enters its setup and F10 the boot menu. With SeaBIOS, Esc opens the boot menu.
+
+### Generic 386
+
+- **SeaBIOS** needs 1 MB of memory or more and a VGA or EGA. **Atlas 286** also runs on the 386, with any display and up
+  to 8 MB.
+- An empty floppy drive delays starting from the hard disk by about two seconds.
+- The board has no chipset registers, no cache and no PCI bus. A **custom BIOS** taken from a real 386 board usually
+  stops early, because it was made for that board's chipset.
 
 ### Hard disks
 
@@ -134,8 +148,8 @@ run CMake again after installing it.
 ctest --test-dir build -j 8
 ```
 
-The unit tests and the Atlas 286 boot tests always run, as do the GLaBIOS floppy tests if NASM is installed. Three CMake
-options enable the rest:
+The unit tests and the boot tests of Atlas 286 and SeaBIOS always run, as do the GLaBIOS floppy tests if NASM is
+installed. CMake options enable the rest:
 
 - `-DFLUXBOX_ROM_DIR=<folder>` boots every BIOS revision through its self test into BASIC and exercises the floppy
   controller.
@@ -143,6 +157,11 @@ options enable the rest:
   [SingleStepTests/8088](https://github.com/SingleStepTests/8088) `v2` folder with `tests/convert_vectors.py`.
 - `-DFLUXBOX_286_VECTORS=<folder>` does the same for the 80286, with the unpacked `.MOO` files of
   [SingleStepTests/80286](https://github.com/SingleStepTests/80286).
+- `-DFLUXBOX_386_VECTORS=<folder>` does it for the 80386, with
+  [SingleStepTests/80386](https://github.com/SingleStepTests/80386).
+- `-DFLUXBOX_TEST386=<file>` runs [test386.asm](https://github.com/barotto/test386.asm) in place of the BIOS. Assemble it
+  with `POST_PORT` set to `0x80`.
+- `-DFLUXBOX_VGA_ROM=<file>`, together with `FLUXBOX_ROM_DIR`, boots the older machines with a VGA.
 
 `fluxbox-headless` runs a scripted machine without a window; its options are listed at the top of
 `tests/headless.cpp`.

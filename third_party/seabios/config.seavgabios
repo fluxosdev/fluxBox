@@ -1,0 +1,10 @@
+# A plain VGA on an ISA bus: no PCI, no VESA modes.
+CONFIG_QEMU=y
+CONFIG_BUILD_VGABIOS=y
+CONFIG_VGA_STANDARD_VGA=y
+CONFIG_VGA_VBE=n
+CONFIG_VGA_PCI=n
+CONFIG_DEBUG_SERIAL=n
+CONFIG_DEBUG_SERIAL_MMIO=n
+# The extra stack needs a variable inside the ROM, and a real card's cannot be written.
+CONFIG_VGA_ALLOCATE_EXTRA_STACK=n

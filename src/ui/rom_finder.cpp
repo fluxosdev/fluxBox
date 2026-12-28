@@ -22,7 +22,7 @@ QStringList romSearchFolders(const std::filesystem::path &configured)
     // user's own ROMs are.
     const QString program = QCoreApplication::applicationDirPath();
     QStringList bundled;
-    for (const char *name : {"glabios", "atlas286"})
+    for (const char *name : {"glabios", "atlas286", "seabios"})
         bundled << program + "/" + name << program + "/../share/fluxbox/" + name;
     if (!configured.empty())
         return QStringList{fromPath(configured)} + bundled;

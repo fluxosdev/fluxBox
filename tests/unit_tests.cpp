@@ -3,6 +3,7 @@
 
 #include "core/cmos_rtc.h"
 #include "core/cpu286.h"
+#include "core/cpu386.h"
 #include "core/cpu8088.h"
 #include "core/disk_image.h"
 #include "core/ega.h"
@@ -12,6 +13,7 @@
 #include "core/pit8253.h"
 #include "core/roms.h"
 #include "core/serial_devices.h"
+#include "core/vga.h"
 #include "ui/config_file.h"
 #include "ui/keymap.h"
 
@@ -229,6 +231,43 @@ void testFpu()
     CHECK(is(fpu.st(0), 0x3FFD, 0x9A209A84FBCFF799) && is(fpu.st(1), 0x4000, 0xC90FDAA22168C235));
 }
 
+// What the 80387 does differently from its predecessors.
+void testFpu387()
+{
+    using fb::Fpu;
+    Fpu fpu(Fpu::Model::I80387);
+    auto is = [](const Fpu::Reg &r, uint16_t se, uint64_t sig) { return r.se == se && r.sig == sig; };
+    auto condition = [&fpu] { return fpu.statusWord() & 0x4700; };
+    CHECK(fpu.controlWord() == 0x037F);
+
+    fpuRun(fpu, {0x1E8, 0x1FB});  // FSINCOS of 1
+    CHECK(is(fpu.st(0), 0x3FFE, 0x8A51407DA8345C92) && is(fpu.st(1), 0x3FFE, 0xD76AA47848677021));
+    CHECK(is(fpuRun(fpu, {0x3E3, 0x1E8, 0x1FE}), 0x3FFE, 0xD76AA47848677021));  // FSIN
+    CHECK(is(fpuRun(fpu, {0x3E3, 0x1E8, 0x1FF}), 0x3FFE, 0x8A51407DA8345C92));  // FCOS
+    fpuRun(fpu, {0x3E3});
+    fpuLoad(fpu, 0x500, 1e20);  // too large: left alone, with C2 set
+    fpuRun(fpu, {0x1FE});
+    CHECK(fpuStore<double>(fpu, 0x510) == 1e20 && (condition() & 0x0400));
+
+    // FPTAN and F2XM1 take arguments the 8087 could not.
+    fpuRun(fpu, {0x3E3});
+    fpuLoad(fpu, 0x500, -0.75);
+    CHECK(is(fpuRun(fpu, {0x1F0}), 0xBFFD, 0xCF901F5CE48EAD21));
+
+    // FPREM1 rounds the quotient to the nearest: 33 - 7 * 5.
+    fpuRun(fpu, {0x3E3});
+    fpuLoad(fpu, 0x700, int16_t(5));
+    fpuLoad(fpu, 0x700, int16_t(33));
+    fpuRun(fpu, {0x1F5});
+    CHECK(fpuStore<int16_t>(fpu, 0x710) == -2 && condition() == 0x4300);
+
+    // Infinities have signs, and FUCOM accepts a quiet NaN.
+    fpuRun(fpu, {0x3E3, 0x1E8, 0x1EE, 0x6F9, 0x1C0, 0x1E0, 0x6D9});
+    CHECK(condition() == 0x0100);
+    fpuRun(fpu, {0x3E3, 0x1EE, 0x1EE, 0x6F9, 0x3E2, 0x1C0, 0x2E9});  // 0 / 0, then FUCOMPP
+    CHECK(condition() == 0x4500 && !(fpu.statusWord() & Fpu::I));
+}
+
 // One megabyte of memory and nothing else.
 struct RamBus : fb::CpuBus {
     std::vector<uint8_t> ram = std::vector<uint8_t>(0x100000);
@@ -316,6 +355,41 @@ void testCoprocessorBus()
     CHECK(bus.word(0x1270A) == 4 && bus.word(0x1270C) == 0x1230);
 }
 
+// Into 32-bit protected mode with paging, a page fault, and back to the culprit.
+void testPaging()
+{
+    using fb::Cpu386;
+    RamBus bus;
+    Cpu386 cpu(bus);
+    for (int seg = Cpu386::ES; seg <= Cpu386::GS; ++seg)
+        cpu.loadRealSegment(seg, 0);
+    cpu.s.eip = 0x100;
+    cpu.s.eflags = Cpu386::AlwaysSet;
+    bus.load(0x480, {0x17, 0x00, 0x00, 0x05, 0, 0, 0x7F, 0x00, 0x00, 0x06, 0, 0});  // GDT and IDT registers
+    bus.load(0x508, {0xFF, 0xFF, 0, 0, 0, 0x9A, 0xCF, 0, 0xFF, 0xFF, 0, 0, 0, 0x92, 0xCF, 0});  // flat code and data
+    bus.load(0x600 + 14 * 8, {0x00, 0x03, 0x08, 0, 0, 0x8E, 0, 0});
+    bus.load(0x1000, {0x03, 0x20, 0, 0, 0x03, 0x30, 0, 0});
+    for (uint32_t page = 0; page < 16; ++page)
+        bus.load(0x2000 + page * 4, {0x03, uint8_t(page << 4), 0, 0});
+    bus.load(0x3000 + 5 * 4, {0x03, 0x50, 0, 0});
+    bus.load(0x5004, {0xBE, 0xBA, 0xFE, 0xCA});
+    bus.load(0x100, {0x0F, 0x01, 0x16, 0x80, 0x04, 0x0F, 0x01, 0x1E, 0x86, 0x04,  // LGDT, LIDT
+                     0x66, 0xB8, 0x00, 0x10, 0, 0, 0x0F, 0x22, 0xD8,              // MOV CR3, 1000
+                     0x0F, 0x20, 0xC0, 0x66, 0x0D, 0x01, 0, 0, 0x80, 0x0F, 0x22, 0xC0,  // CR0 |= PG | PE
+                     0x66, 0xEA, 0x00, 0x02, 0, 0, 0x08, 0});                     // JMP 08:00000200
+    bus.load(0x200, {0x66, 0xB8, 0x10, 0, 0x8E, 0xD8, 0x8E, 0xD0, 0xBC, 0x00, 0x80, 0, 0,  // DS, SS, ESP
+                     0xB8, 0x78, 0x56, 0x34, 0x12, 0xA3, 0x08, 0x50, 0x40, 0,     // MOV [405008], 12345678
+                     0x8B, 0x1D, 0x04, 0x70, 0x40, 0, 0xF4});                     // MOV EBX, [407004]; HLT
+    bus.load(0x300, {0x0F, 0x20, 0xD2, 0x59, 0xC7, 0x05, 0x1C, 0x30, 0, 0,        // MOV EDX, CR2; POP ECX
+                     0x03, 0x50, 0, 0, 0xCF});                                    // map the page; IRETD
+    for (int i = 0; i < 40 && !cpu.halted(); ++i)
+        cpu.step();
+    CHECK(cpu.halted() && cpu.s.regs[Cpu386::EBX] == 0xCAFEBABE);
+    CHECK(cpu.s.regs[Cpu386::EDX] == 0x407004 && cpu.s.regs[Cpu386::ECX] == 0);  // a read, page absent
+    CHECK(bus.word(0x5008) == 0x5678 && bus.word(0x500A) == 0x1234);
+    CHECK(bus.word(0x3014) == 0x5063 && bus.word(0x301C) == 0x5023);  // accessed, and one of them written
+}
+
 void testClock()
 {
     fb::CmosRtc rtc;
@@ -364,6 +438,16 @@ void testKeyboardController()
     kbc.keyEvent(0x1E, true);
     kbc.keyEvent(0x1E, false);
     CHECK(next() == 0x1C && next() == 0xF0 && next() == 0x1C);
+    // The 101-key keyboard has an identity and tells its scan code set.
+    kbc.writeData(0xF2);
+    CHECK(next() == 0xFA && next() == -1);
+    kbc.setEnhancedKeyboard(true);
+    kbc.writeData(0xF2);
+    CHECK(next() == 0xFA && next() == 0xAB && next() == 0x83);
+    kbc.writeData(0xF0);
+    CHECK(next() == 0xFA);
+    kbc.writeData(0x00);
+    CHECK(next() == 0xFA && next() == 0x02);
     kbc.writeCommand(0xD1);
     kbc.writeData(0xDD);
     CHECK(!kbc.a20());
@@ -499,6 +583,74 @@ void testEga()
     CHECK(ega.decodes(0x3B4) && !ega.decodes(0x3D4));
 }
 
+void testVga()
+{
+    fb::Vga vga;
+    auto set = [&vga](uint16_t port, uint8_t index, uint8_t v) { vga.ioWrite(port, index); vga.ioWrite(port + 1, v); };
+    auto get = [&vga](uint16_t port, uint8_t index) { vga.ioWrite(port, index); return int(vga.ioRead(port + 1)); };
+    // BIOS mode 13h: 320x200 in 256 colours, each line twice.
+    static const uint8_t sequencer[] = {0x03, 0x01, 0x0F, 0x00, 0x0E};
+    static const uint8_t crtc[] = {0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0x41, 0x00, 0x00, 0x00,
+                                   0x00, 0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28, 0x40, 0x96, 0xB9, 0xA3, 0xFF};
+    static const uint8_t graphics[] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x0F, 0xFF};
+    vga.ioWrite(0x3C2, 0x63);
+    for (uint8_t i = 0; i < sizeof sequencer; ++i)
+        set(0x3C4, i, sequencer[i]);
+    for (uint8_t i = 0; i < sizeof crtc; ++i)
+        set(0x3D4, i, crtc[i]);
+    for (uint8_t i = 0; i < sizeof graphics; ++i)
+        set(0x3CE, i, graphics[i]);
+    vga.ioRead(0x3DA);
+    for (uint8_t i = 0; i < 0x14; ++i) {
+        vga.ioWrite(0x3C0, i);
+        vga.ioWrite(0x3C0, i < 0x10 ? i : i == 0x10 ? 0x41 : i == 0x12 ? 0x0F : 0);
+    }
+    vga.ioWrite(0x3C0, 0x20);
+    CHECK(get(0x3C4, 4) == 0x0E && get(0x3D4, 0x13) == 0x28 && vga.ioRead(0x3CC) == 0x63);  // unlike an EGA's
+    set(0x3D4, 0, 0x33);
+    CHECK(get(0x3D4, 0) == 0x5F);  // locked
+
+    // The DAC counts through red, green and blue, then to the next entry.
+    vga.ioWrite(0x3C8, 0xC8);
+    for (uint8_t v : {0x3F, 0x20, 0x01, 0x00, 0x3F, 0x00})
+        vga.ioWrite(0x3C9, v);
+    vga.ioWrite(0x3C7, 0xC8);
+    for (int v : {0x3F, 0x20, 0x01, 0x00, 0x3F})
+        CHECK(vga.ioRead(0x3C9) == v);
+
+    vga.memWrite(0xA0000, 0xC8);  // top left, and the pixel right of it
+    vga.memWrite(0xA0001, 0xC9);
+    vga.memWrite(0xA0000 + 199 * 320 + 319, 0xC9);
+    CHECK(vga.memRead(0xA0001) == 0xC9);
+    vga.tick(4772727 / 10);
+    const unsigned before = vga.frameCount();
+    for (int i = 0; i < 4772727; i += 100)
+        vga.tick(100);
+    CHECK(vga.frameCount() - before == 70);
+    const fb::Frame &frame = vga.frame();
+    CHECK(frame.width == 320 && frame.height == 400 && frame.pixels.empty() && frame.rgb.size() == 320 * 400);
+    if (frame.rgb.size() == 320 * 400) {
+        CHECK(frame.rgb[0] == 0xFF8204 && frame.rgb[1] == 0x00FF00 && frame.rgb[2] == 0);
+        CHECK(frame.rgb[320] == 0xFF8204 && frame.rgb[640] == 0 && frame.rgb.back() == 0x00FF00);
+    }
+
+    // "Mode X": without chain 4 every address holds a pixel in each plane.
+    set(0x3C4, 4, 0x06);
+    set(0x3C4, 2, 0x04);
+    vga.memWrite(0xA0000, 0x55);
+    set(0x3CE, 4, 2);
+    CHECK(vga.memRead(0xA0000) == 0x55);
+    set(0x3CE, 4, 0);
+    CHECK(vga.memRead(0xA0000) == 0xC8);
+    // Write mode 3: the data masks the set/reset colour.
+    set(0x3C4, 2, 0x0F);
+    set(0x3CE, 5, 0x43);
+    set(0x3CE, 0, 0x01);
+    vga.memRead(0xA0000);
+    vga.memWrite(0xA0000, 0x0F);
+    CHECK(vga.memRead(0xA0000) == 0xCF);
+}
+
 void testDiskImages(const QDir &dir)
 {
     std::string error;
@@ -608,6 +760,30 @@ void testValidation()
     c.machine = fb::MachineType::Pc5150;
     c.bios = fb::BiosVersion::Pc1981Oct;
     CHECK(hasFatal(c));  // would never start the card's ROM
+
+    c = {};
+    c.machine = fb::MachineType::Generic386;
+    c.bios = fb::defaultBios(c.machine);
+    c.video = fb::VideoType::Vga;
+    c.ramKb = 65536;
+    c.floppyDrives = 0;
+    CHECK(c.bios == fb::BiosVersion::SeaBios && fb::validate(c).empty() && c.clockMhz() == 33);
+    c.cpuMhz = 40;
+    CHECK(!hasFatal(c));
+    c.cpuMhz = 12;
+    CHECK(hasFatal(c));
+    c.cpuMhz = 0;
+    c.ramKb = 640;
+    CHECK(hasFatal(c));  // SeaBIOS needs some extended memory
+    c.ramKb = 1024;
+    c.video = fb::VideoType::Cga;
+    CHECK(hasFatal(c));  // and an adapter with a ROM
+    c.bios = fb::BiosVersion::Atlas286;
+    CHECK(!hasFatal(c));
+    c.machine = fb::MachineType::Generic286;
+    c.bios = fb::BiosVersion::SeaBios;
+    c.video = fb::VideoType::Vga;
+    CHECK(hasFatal(c));  // 32-bit code
 }
 
 void testConfigFiles(const QDir &dir)
@@ -664,6 +840,18 @@ void testConfigFiles(const QDir &dir)
     CHECK(fromPath(b.machine.serial[1].file) == dir.filePath("com2.txt"));
     CHECK(loadConfig(file, b, error));
 
+    EmulatorConfig clone;
+    clone.machine.machine = fb::MachineType::Generic386;
+    clone.machine.bios = fb::BiosVersion::SeaBios;
+    clone.machine.cpuMhz = 40;
+    clone.machine.ramKb = 16384;
+    clone.machine.video = fb::VideoType::Vga;
+    const QString cloneFile = dir.filePath("386.fluxbox");
+    CHECK(saveConfig(cloneFile, clone, error) && loadConfig(cloneFile, b, error));
+    CHECK(b.machine.machine == fb::MachineType::Generic386 && b.machine.bios == fb::BiosVersion::SeaBios);
+    CHECK(b.machine.cpuMhz == 40 && b.machine.ramKb == 16384 && b.machine.video == fb::VideoType::Vga);
+    CHECK(loadConfig(file, b, error));
+
     // Images next to the config move with it.
     CHECK(QDir(dir).mkpath("moved"));
     const QString moved = dir.filePath("moved/machine.fluxbox");
@@ -687,7 +875,7 @@ void testConfigFiles(const QDir &dir)
     CHECK(rejects("{}"));
     CHECK(rejects(R"({"fluxBoxConfig": 99, "machine": "xt", "video": "cga"})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "ps2", "video": "cga"})"));
-    CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "vga"})"));
+    CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "xga"})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "at", "video": "cga", "ramKb": 640, "cpuMhz": 12})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "serial": [{"device": "modem"}]})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "ramKb": 9999})"));
@@ -701,6 +889,24 @@ void testRoms()
     CHECK(fb::crc32(text, 9) == 0xCBF43926u);
     const fb::RomLibrary empty;
     CHECK(!fb::selectRoms(empty, {}).ok());
+
+    // SeaBIOS comes with a VGA ROM, which is for a 386 only.
+    fb::RomLibrary sea;
+    sea.scan(FLUXBOX_SEABIOS_DIR);
+    fb::MachineConfig c;
+    c.machine = fb::MachineType::Generic386;
+    c.bios = fb::BiosVersion::SeaBios;
+    c.ramKb = 4096;
+    c.video = fb::VideoType::Vga;
+    const fb::SystemRoms roms = fb::selectRoms(sea, c);
+    CHECK(roms.ok() && roms.shadow && roms.system.size() == 0x20000 && !roms.video.empty());
+    c.video = fb::VideoType::Ega;
+    CHECK(!fb::selectRoms(sea, c).ok());
+    c.machine = fb::MachineType::Generic286;
+    c.bios = fb::BiosVersion::Atlas286;
+    c.video = fb::VideoType::Vga;
+    const auto missing = fb::selectRoms(sea, c).missing;
+    CHECK(missing.size() == 2);  // Atlas, and IBM's VGA ROM
 }
 
 void testKeymap()
@@ -740,11 +946,14 @@ int main()
     testPit();
     testClock();
     testFpu();
+    testFpu387();
     testCoprocessorBus();
+    testPaging();
     testKeyboardController();
     testSerial();
     testAtDisk(dir);
     testEga();
+    testVga();
     testDiskImages(dir);
     testValidation();
     testConfigFiles(dir);

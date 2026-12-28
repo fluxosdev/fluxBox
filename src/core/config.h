@@ -10,8 +10,8 @@
 
 namespace fb {
 
-enum class MachineType { Pc5150, Xt5160, XtClone, At5170, Generic286 };  // clones share the IBM hardware
-enum class VideoType { Mda, Cga, Ega };
+enum class MachineType { Pc5150, Xt5160, XtClone, At5170, Generic286, Generic386 };  // clones share the IBM hardware
+enum class VideoType { Mda, Cga, Ega, Vga };
 
 enum class BiosVersion {
     Pc1981Apr,  // 04/24/81, 5150 rev 1
@@ -28,6 +28,7 @@ enum class BiosVersion {
     At1985Nov,  // 11/15/85, 5170 at 8 MHz, adds 1.44 MB drives
     AtlasAt,    // Atlas 286, open source, shipped with fluxBox: build for the 5170
     Atlas286,   // Atlas 286 for 286 clone boards
+    SeaBios,    // SeaBIOS, open source, shipped with fluxBox; needs a 386
 };
 
 struct FloppyConfig {
@@ -55,10 +56,10 @@ struct MachineConfig {
     BiosVersion bios = BiosVersion::Xt1982Nov;
     std::filesystem::path customBios;  // overrides `bios` when set
     int cpuMhz = 0;                    // 0 = what the machine and BIOS were made for
-    bool fpu = false;                  // a math coprocessor: 8087, or 80287 on AT-class machines
+    bool fpu = false;                  // a math coprocessor: 8087, 80287 or 80387, to go with the processor
     int ramKb = 256;
     VideoType video = VideoType::Cga;
-    std::filesystem::path customVideoBios;  // overrides IBM's EGA ROM when set
+    std::filesystem::path customVideoBios;  // overrides the EGA's or VGA's own ROM when set
     int floppyDrives = 1;
     std::array<FloppyConfig, 2> floppies;
     std::array<HardDiskConfig, 2> hardDisks;
@@ -67,8 +68,11 @@ struct MachineConfig {
     std::filesystem::path cmosFile;         // keeps the AT's battery-backed memory; may be empty
 
     bool hasHardDisk() const { return !hardDisks[0].image.empty() || !hardDisks[1].image.empty(); }
-    bool isAt() const { return machine == MachineType::At5170 || machine == MachineType::Generic286; }
-    // An 80286's clock in MHz, with the default filled in.
+    // Built like an AT: an 80286 or 80386 with the AT's board.
+    bool isAt() const { return machine == MachineType::At5170 || machine == MachineType::Generic286 || is386(); }
+    bool is386() const { return machine == MachineType::Generic386; }
+    const char *fpuName() const { return is386() ? "80387" : isAt() ? "80287" : "8087"; }
+    // The clock of an 80286 or 80386 in MHz, with the default filled in.
     int clockMhz() const;
     FloppyType floppyType(int drive) const
     {
@@ -83,11 +87,11 @@ struct BiosInfo {
     const char *name;
     int minRamKb, maxRamKb;
     int ramStepKb;
-    bool adapterRoms;  // initialises adapter ROMs, needed for hard disks and EGA
+    bool adapterRoms;  // initialises adapter ROMs, needed for hard disks, EGA and VGA
     int mhz = 0;       // the clock an AT BIOS was made for
     int maxMhz = 0;    // IBM's stop with an error on a faster processor; 0 = no limit
 
-    // IBM's AT BIOSes also run on a compatible 286 board.
+    // IBM's AT BIOSes also run on a compatible 286 board, and Atlas 286 on a 386.
     bool fits(MachineType m) const;
 };
 

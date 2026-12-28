@@ -32,7 +32,8 @@ void Ega::reset()
     seqIndex_ = gfxIndex_ = crtcIndex_ = attrIndex_ = 0;
     attrData_ = false;
     misc_ = feature_ = 0;
-    irq_ = active_ = false;
+    irq_ = active_ = secondScan_ = false;
+    panning_ = true;
     phase_ = 0;
     column_ = line_ = rowScan_ = syncLeft_ = width_ = lines_ = 0;
     rowStart_ = startLatch_ = 0;
@@ -59,14 +60,26 @@ uint32_t Ega::windowOffset(uint32_t addr) const
     return (gfx_[6] >> 2 & 3) < 2 ? addr & 0xFFFF : addr & 0x7FFF;
 }
 
+uint32_t Ega::readPlane(uint32_t at, int &plane) const
+{
+    if (!(gfx_[5] & 0x10))
+        return at;
+    plane = (plane & 2) | int(at & 1);  // odd/even: the low address bit picks the plane
+    return at & ~1u;
+}
+
+uint32_t Ega::writePlanes(uint32_t at, int &planes) const
+{
+    if (seq_[4] & 0x04)
+        return at;
+    planes &= at & 1 ? 0x0A : 0x05;
+    return at & ~1u;
+}
+
 uint8_t Ega::readPlanes(uint32_t addr, std::array<uint8_t, 4> &latches) const
 {
-    uint32_t at = windowOffset(addr);
     int plane = gfx_[4] & 3;
-    if (gfx_[5] & 0x10) {  // odd/even: the low address bit picks the plane
-        plane = (plane & 2) | int(at & 1);
-        at &= ~1u;
-    }
+    const uint32_t at = readPlane(windowOffset(addr), plane);
     std::copy_n(&vram_[at * 4], 4, latches.begin());
     if (!(gfx_[5] & 0x08))
         return latches[size_t(plane)];
@@ -87,15 +100,12 @@ uint8_t Ega::memPeek(uint32_t addr) const
 
 void Ega::memWrite(uint32_t addr, uint8_t v)
 {
-    uint32_t at = windowOffset(addr);
     int planes = seq_[2] & 0x0F;
-    if (!(seq_[4] & 0x04)) {
-        planes &= at & 1 ? 0x0A : 0x05;
-        at &= ~1u;
-    }
+    const uint32_t at = writePlanes(windowOffset(addr), planes);
     const int mode = gfx_[5] & 3;
     const uint8_t rotated = std::rotr(v, gfx_[3] & 7);
-    const uint8_t mask = gfx_[8];
+    // Mode 3, which only the VGA has, turns the data into another mask.
+    const uint8_t mask = mode == 3 ? gfx_[8] & rotated : gfx_[8];
     for (size_t p = 0; p < 4; ++p) {
         if (!(planes >> p & 1))
             continue;
@@ -107,6 +117,8 @@ void Ega::memWrite(uint32_t addr, uint8_t v)
         uint8_t data = rotated;
         if (mode == 2)
             data = v >> p & 1 ? 0xFF : 0;
+        else if (mode == 3)
+            data = gfx_[0] >> p & 1 ? 0xFF : 0;
         else if (gfx_[1] >> p & 1)
             data = gfx_[0] >> p & 1 ? 0xFF : 0;
         switch (gfx_[3] >> 3 & 3) {
@@ -141,9 +153,11 @@ uint8_t Ega::ioRead(uint16_t port)
     const int reg = port & 0x0F;
     if (reg < 8)
         return (reg & 1) && crtcIndex_ >= 0x0C && crtcIndex_ <= 0x0F ? crtc_[crtcIndex_] : 0xFF;
-    if (reg != 0x0A)
-        return 0xFF;
+    return reg == 0x0A ? readStatus() : 0xFF;
+}
 
+uint8_t Ega::readStatus()
+{
     attrData_ = false;
     const bool display = active_ && column_ < columns();
     // Two of the colour lines are fed back for the card's self-test.
@@ -197,47 +211,62 @@ void Ega::writeCrtc(uint8_t v)
 
 void Ega::tick(int clocks)
 {
-    static const int64_t dotClocks[4] = {14318181, 16257000, 14318181, 14318181};
-    phase_ += clocks * dotClocks[misc_ >> 2 & 3];
+    phase_ += clocks * dotClock();
     const int64_t cost = characterDots() * (seq_[1] & 0x08 ? 2 : 1) * kSystemHz;
     while (phase_ >= cost) {
         phase_ -= cost;
-        if (++column_ > crtc_[0] + 1) {
+        if (++column_ >= horizontalTotal()) {
             column_ = 0;
             nextLine();
         }
     }
 }
 
+Ega::Vertical Ega::vertical() const
+{
+    // Nine-bit registers keep their top bit in the overflow register.
+    auto reg = [this](size_t r, int overflowBit) { return crtc_[r] | (crtc_[7] >> overflowBit & 1) << 8; };
+    return {std::max(1, reg(0x06, 0)) + 2, reg(0x12, 1), reg(0x10, 2), ((crtc_[0x11] - crtc_[0x10]) & 0x0F) + 1, reg(0x18, 4)};
+}
+
 void Ega::nextLine()
 {
+    const Vertical v = vertical();
     if (syncLeft_ > 0)
         --syncLeft_;
 
-    if (line_ == vertical(0x18, 4)) {  // split screen: the rest comes from address 0
+    if (line_ == v.split) {  // split screen: the rest comes from address 0
         rowStart_ = 0;
         rowScan_ = 0;
+        secondScan_ = false;
+        splitStarts();
+    } else if (doubleScan() && !secondScan_) {
+        secondScan_ = true;
     } else if (rowScan_ == (crtc_[9] & 0x1F)) {
         rowScan_ = 0;
         rowStart_ = uint16_t(rowStart_ + crtc_[0x13] * 2);
+        secondScan_ = false;
     } else {
         rowScan_ = (rowScan_ + 1) & 0x1F;
+        secondScan_ = false;
     }
 
-    if (++line_ > std::max(1, vertical(0x06, 0)) + 1 || line_ >= kMaxLines) {
+    if (++line_ >= v.total) {
         line_ = 0;
         ++fields_;
+        secondScan_ = false;
+        panning_ = true;
         rowScan_ = crtc_[8] & 0x1F;
         rowStart_ = startLatch_;
     }
-    if (line_ == vertical(0x10, 2)) {
+    if (line_ == v.sync) {
         startLatch_ = uint16_t(crtc_[0x0C] << 8 | crtc_[0x0D]);
-        syncLeft_ = ((crtc_[0x11] - crtc_[0x10]) & 0x0F) + 1;
+        syncLeft_ = v.syncLines;
         if ((crtc_[0x11] & 0x30) == 0x10)
             irq_ = true;
         finishFrame();
     }
-    active_ = line_ <= vertical(0x12, 1);
+    active_ = line_ <= v.displayEnd && line_ < kMaxLines;
     if (active_)
         renderLine();
 }
@@ -255,7 +284,6 @@ uint16_t Ega::mapAddress(uint16_t counter, int rowScan) const
     return uint16_t(a);
 }
 
-// What the monitor shows for a palette register's six lines.
 uint8_t Ega::monitorColour(uint8_t v) const
 {
     v &= 0x3F;
@@ -268,15 +296,23 @@ uint8_t Ega::monitorColour(uint8_t v) const
     return uint8_t((v & 7) | (v & 0x10 ? 0x38 : 0));
 }
 
+bool Ega::cursorLine() const
+{
+    const int start = crtc_[0x0A] & 0x1F, end = crtc_[0x0B] & 0x1F;
+    return start <= end ? rowScan_ >= start && rowScan_ <= end : rowScan_ >= start || rowScan_ <= end;
+}
+
 void Ega::renderLine()
 {
     uint8_t *const row = &raster_[size_t(line_) * kMaxWidth];
     const int dots = characterDots();
     const int count = std::min(columns(), kMaxWidth / dots - 1);
-    width_ = count * dots;
+    const bool eightBit = eightBitPixels();
+    width_ = eightBit ? count * 4 : count * dots;
     lines_ = std::max(lines_, line_ + 1);
-    if (!(attrIndex_ & 0x20)) {  // the CPU owns the palette
+    if (blanked()) {
         std::fill_n(row, width_, monitorColour(attr_[0x11]));
+        lineDrawn();
         return;
     }
 
@@ -288,10 +324,13 @@ void Ega::renderLine()
     const bool graphics = mode & 0x01, blinkEnabled = mode & 0x08;
     const bool blinkOff = fields_ & 0x10, cursorOn = fields_ & 0x08;
     const uint16_t cursorAt = uint16_t(crtc_[0x0E] << 8 | crtc_[0x0F]);
-    const int cursorStart = crtc_[0x0A] & 0x1F, cursorEnd = crtc_[0x0B] & 0x1F;
-    const bool cursorLine = cursorStart <= cursorEnd ? rowScan_ >= cursorStart && rowScan_ <= cursorEnd
-                                                     : rowScan_ >= cursorStart || rowScan_ <= cursorEnd;
-    const int pan = (attr_[0x13] & 0x0F) % dots;
+    const bool cursorHere = cursorOn && cursorLine();
+    const int fonts[2] = {fontOffset(false), fontOffset(true)};
+    // With nine dots to a character the register counts from 8, then 0 to 7.
+    int pan = panning_ ? attr_[0x13] & 0x0F : dots == 9 ? 8 : 0;
+    pan = dots == 9 ? pan >= 8 ? 0 : pan + 1 : pan & 7;
+    if (eightBit)
+        pan /= 2;
 
     // One extra character is needed when the line is panned.
     uint8_t line[kMaxWidth + 16];
@@ -301,8 +340,8 @@ void Ega::renderLine()
         const uint8_t *cell = &vram_[size_t(mapAddress(counter, rowScan_)) * 4];
         if (!graphics) {
             const uint8_t ch = cell[0], attr = cell[1];
-            const int map = attr & 0x08 ? seq_[3] >> 2 & 3 : seq_[3] & 3;
-            unsigned bits = unsigned(vram_[(size_t(map) * 0x4000 + ch * 32u + unsigned(rowScan_)) * 4 + 2]) << 1;
+            const size_t glyph = size_t(fonts[attr >> 3 & 1]) + ch * 32u + unsigned(rowScan_);
+            unsigned bits = unsigned(vram_[glyph * 4 + 2]) << 1;
             if ((mode & 0x04) && (ch & 0xE0) == 0xC0)
                 bits |= bits >> 1 & 1;  // line-drawing characters reach the ninth dot
             uint8_t fg = attr & 0x0F, bg = attr >> 4;
@@ -313,10 +352,12 @@ void Ega::renderLine()
             }
             if ((mode & 0x02) && (attr & 0x07) == 1 && rowScan_ == (crtc_[0x14] & 0x1F))
                 bits = 0x1FF;
-            if (cursorLine && cursorOn && counter == cursorAt)
+            if (cursorHere && counter == cursorAt)
                 bits = 0x1FF;
             for (int i = 0; i < dots; ++i)
                 *out++ = palette[bits & (0x100u >> i) ? fg : bg];
+        } else if (eightBit) {  // a byte per pixel, from each plane in turn
+            out = std::copy_n(cell, 4, out);
         } else if (gfx_[5] & 0x20) {  // two bits per pixel, as on the CGA
             for (int i = 0; i < 8; ++i) {
                 const int shift = 6 - (i & 3) * 2;
@@ -330,6 +371,7 @@ void Ega::renderLine()
         }
     }
     std::copy_n(line + pan, width_, row);
+    lineDrawn();
 }
 
 void Ega::finishFrame()
@@ -349,8 +391,8 @@ std::vector<std::vector<uint8_t>> Ega::textScreen() const
 {
     if ((attr_[0x10] & 0x01) || !(misc_ & 0x02))
         return {};
-    const int height = (crtc_[9] & 0x1F) + 1;
-    const int rows = std::min((vertical(0x12, 1) + 1) / height, 60);
+    const int height = ((crtc_[9] & 0x1F) + 1) * (doubleScan() ? 2 : 1);
+    const int rows = std::min((vertical().displayEnd + 1) / height, 60);
     std::vector<std::vector<uint8_t>> out(size_t(std::max(rows, 0)));
     uint16_t at = startLatch_;
     for (auto &row : out) {

@@ -22,6 +22,7 @@ add_library(fluxbox-core STATIC
     src/core/cmos_rtc.cpp
     src/core/config.cpp
     src/core/cpu286.cpp
+    src/core/cpu386.cpp
     src/core/cpu8088.cpp
     src/core/crtc6845.cpp
     src/core/disk_image.cpp
@@ -39,6 +40,7 @@ add_library(fluxbox-core STATIC
     src/core/roms.cpp
     src/core/serial_devices.cpp
     src/core/uart8250.cpp
+    src/core/vga.cpp
     src/core/video.cpp
 )
 target_include_directories(fluxbox-core PUBLIC src)
@@ -77,14 +79,16 @@ if(WIN32)
 endif()
 set_target_properties(fluxBox PROPERTIES AUTORCC ON)
 
-# Two open-source BIOSes ship next to the program: GLaBIOS for the PC and XT, whose
-# licence (GPLv3) requires the licence text and the source to travel with the ROMs,
-# and Atlas 286 (MIT) for the 286 machines.
+# Three open-source BIOSes ship next to the program: GLaBIOS (GPLv3) for the PC and
+# XT, Atlas 286 (MIT) for the 286 machines and SeaBIOS (LGPLv3) for the 386. The first
+# and the last have to travel with their licence texts and their source.
 set(glabios ${CMAKE_SOURCE_DIR}/third_party/glabios)
 set(atlas286 ${CMAKE_SOURCE_DIR}/third_party/atlas286)
+set(seabios ${CMAKE_SOURCE_DIR}/third_party/seabios)
 add_custom_command(TARGET fluxBox POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${glabios} $<TARGET_FILE_DIR:fluxBox>/glabios
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${atlas286} $<TARGET_FILE_DIR:fluxBox>/atlas286
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${seabios} $<TARGET_FILE_DIR:fluxBox>/seabios
     VERBATIM)
 
 # Windows packages: "cmake --build build --target portable" makes a zip, and
@@ -97,6 +101,7 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fluxBox> ${files}
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${glabios} ${files}/glabios
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${atlas286} ${files}/atlas286
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${seabios} ${files}/seabios
         COMMAND Qt6::windeployqt --no-translations --compiler-runtime ${files}/fluxBox.exe
         DEPENDS fluxBox
         VERBATIM)
@@ -134,9 +139,9 @@ endif()
 include(GNUInstallDirs)
 install(TARGETS fluxBox)
 if(WIN32)
-    install(DIRECTORY ${glabios} ${atlas286} DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY ${glabios} ${atlas286} ${seabios} DESTINATION ${CMAKE_INSTALL_BINDIR})
 else()
-    install(DIRECTORY ${glabios} ${atlas286} DESTINATION ${CMAKE_INSTALL_DATADIR}/fluxbox)
+    install(DIRECTORY ${glabios} ${atlas286} ${seabios} DESTINATION ${CMAKE_INSTALL_DATADIR}/fluxbox)
 endif()
 qt_generate_deploy_app_script(TARGET fluxBox OUTPUT_SCRIPT deploy_script NO_UNSUPPORTED_PLATFORM_ERROR)
 install(SCRIPT ${deploy_script})

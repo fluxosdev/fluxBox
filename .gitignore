@@ -12,3 +12,6 @@ CMakeUserPresets.json
 
 # Atlas 286 is under the MIT licence and ships with fluxBox, too.
 !/third_party/atlas286/*.BIN
+
+# SeaBIOS is under the LGPL and ships with fluxBox, too.
+!/third_party/seabios/*.bin

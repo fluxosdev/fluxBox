@@ -45,7 +45,7 @@ int main(int argc, char **argv)
 #endif
 
     QCommandLineParser parser;
-    parser.setApplicationDescription("IBM PC and PC/XT emulator");
+    parser.setApplicationDescription("Emulator of the IBM PC, PC/XT and PC/AT and their clones");
     parser.addHelpOption();
     parser.addVersionOption();
     parser.addPositionalArgument("config", "Configuration to open and power on (.fluxbox)", "[config]");

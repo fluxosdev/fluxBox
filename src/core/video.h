@@ -14,11 +14,13 @@ namespace fb {
 
 // One completed field. CGA pixels are RGBI values (0-15); MDA pixels are
 // intensity levels (0 off, 1 normal, 2 bright); EGA pixels are the six colour
-// lines of the monitor cable (rgbRGB, 0-63).
+// lines of the monitor cable (rgbRGB, 0-63). A VGA's are in `rgb` instead, as
+// 0xRRGGBB: its palette may change from line to line.
 struct Frame {
     int width = 0;
     int height = 0;
     std::vector<uint8_t> pixels;
+    std::vector<uint32_t> rgb;
 };
 
 using FontRom = std::array<uint8_t, 8192>;  // IBM character ROM 5788005 layout

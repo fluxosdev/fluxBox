@@ -19,8 +19,10 @@ enum : uint8_t { Ack = 0xFA, Resend = 0xFE, SelfTestPassed = 0xAA };
 void Kbc8042::reset()
 {
     const uint8_t inputs = inputPort_;
+    const bool enhanced = enhanced_;
     *this = Kbc8042();
     inputPort_ = inputs;
+    enhanced_ = enhanced;
     keyboardReply(SelfTestPassed, kSelfTestClocks);  // the keyboard powers up too
 }
 
@@ -129,9 +131,11 @@ void Kbc8042::keyboardReply(uint8_t v, int delay)
 void Kbc8042::keyboardCommand(uint8_t v)
 {
     constexpr int kReplyClocks = 2 * kClocksPerByte;
-    if (keyboardPending_ && v < 0xED) {  // the argument of ED (lights) or F3 (repeat rate)
-        keyboardPending_ = 0;
+    if (keyboardPending_ && v < 0xED) {  // the argument of ED (lights), F0 (code set) or F3 (repeat rate)
         keyboardReply(Ack, kReplyClocks);
+        if (keyboardPending_ == 0xF0 && v == 0)
+            keyboardReply(0x02, 0);  // the set in use; the keyboard stays with it
+        keyboardPending_ = 0;
         return;
     }
     keyboardPending_ = 0;
@@ -148,6 +152,14 @@ void Kbc8042::keyboardCommand(uint8_t v)
     case 0xF5: keys_.clear(); scanning_ = false; break;
     case 0xF6: keys_.clear(); scanning_ = true; break;
     case 0xFF: keys_.clear(); scanning_ = true; break;
+    case 0xF0: keyboardPending_ = enhanced_ ? v : 0; break;
+    case 0xF2:
+        keyboardReply(Ack, kReplyClocks);
+        if (enhanced_) {  // its identity
+            keyboardReply(0xAB, 0);
+            keyboardReply(commandByte_ & 0x40 ? 0x41 : 0x83, 0);
+        }
+        return;
     default:
         if (v < 0xED) {
             keyboardReply(Resend, kReplyClocks);
@@ -198,7 +210,8 @@ void Kbc8042::tick(int clocks)
     }
     lastSent_ = data_;
     outputFull_ = true;
-    cableDelay_ = item.code == Ack && !replies_.empty() ? kSelfTestClocks : kClocksPerByte;
+    cableDelay_ = item.code == Ack && !replies_.empty() && replies_.front().code == SelfTestPassed ? kSelfTestClocks
+                                                                                                    : kClocksPerByte;
 }
 
 } // namespace fb
