@@ -57,6 +57,7 @@ struct MachineConfig {
     std::filesystem::path customBios;  // overrides `bios` when set
     int cpuMhz = 0;                    // 0 = what the machine and BIOS were made for
     bool fpu = false;                  // a math coprocessor: 8087, 80287 or 80387, to go with the processor
+    bool recompiler = false;           // translate the 80386's programs into host code; other machines ignore it
     int ramKb = 256;
     VideoType video = VideoType::Cga;
     std::filesystem::path customVideoBios;  // overrides the EGA's or VGA's own ROM when set

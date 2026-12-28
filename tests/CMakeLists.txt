@@ -29,6 +29,13 @@ if(FLUXBOX_386_VECTORS)
     add_test(NAME cpu386-vectors COMMAND cpu386_vectors ${FLUXBOX_386_VECTORS})
 endif()
 
+# Random programs, on the interpreter and the recompiler at once.
+add_executable(recompiler_test recompiler_test.cpp)
+target_link_libraries(recompiler_test PRIVATE fluxbox-core)
+foreach(mode real flat segments paging)
+    add_test(NAME recompiler-${mode} COMMAND recompiler_test --mode ${mode} --programs 250)
+endforeach()
+
 add_executable(fluxbox-headless headless.cpp)
 target_link_libraries(fluxbox-headless PRIVATE fluxbox-core)
 
@@ -54,6 +61,7 @@ add_atlas_test(286-cga --286 --cga)
 add_atlas_test(286-fast --286 --fpu --mhz 25 --ram 4096 --mda --drives 2)
 add_atlas_test(386-cga --386 --bios atlas-286 --cga)
 add_atlas_test(386-fast --386 --bios atlas-286 --fpu --mhz 40 --ram 8192 --mda --drives 2)
+add_atlas_test(386-recompiler --386 --recompiler --bios atlas-286 --fpu --cga)
 add_atlas_test(at-256k --at --bios atlas-at --ram 256 --mda --mouse 1)
 add_atlas_test(at-2048k --at --bios atlas-at --ram 2048 --cga)
 
@@ -69,11 +77,15 @@ endfunction()
 add_seabios_test(1m-16mhz --ram 1024 --mhz 16)
 add_seabios_test(64m-40mhz --ram 65536 --mhz 40 --fpu --drives 2)
 add_seabios_test(no-floppy --ram 4096 --drives 0)
+add_seabios_test(recompiler-1m-16mhz --recompiler --ram 1024 --mhz 16)
+add_seabios_test(recompiler-64m-40mhz --recompiler --ram 65536 --mhz 40 --fpu --drives 2)
 
 # test386.asm (github.com/barotto/test386.asm) takes the place of the BIOS.
 if(FLUXBOX_TEST386)
     add_test(NAME test386 COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/seabios
         --386 --vga --ram 4096 --bios-file ${FLUXBOX_TEST386} wait=30 expect-post=FF)
+    add_test(NAME test386-recompiler COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/seabios
+        --386 --recompiler --vga --ram 4096 --bios-file ${FLUXBOX_TEST386} wait=30 expect-post=FF)
 endif()
 
 # The floppy test boots its own disk (needs NASM). With GLaBIOS, which is in the

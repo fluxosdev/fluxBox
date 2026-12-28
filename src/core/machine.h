@@ -55,7 +55,8 @@ public:
     void ejectFloppy(int drive) { fdc_.eject(drive); }
     const DiskImage *floppy(int drive) const { return fdc_.image(drive); }
     const DiskImage *hardDisk(int drive) const { return at_ ? ata_.image(drive) : hdc_.image(drive); }
-    // Disk images and serial output files that could not be opened.
+    // Disk images and serial output files that could not be opened, and other parts of
+    // the configuration the host does not allow.
     const std::vector<std::string> &diskErrors() const { return diskErrors_; }
 
     const VideoCard &video() const { return *video_; }
@@ -78,6 +79,7 @@ private:
     bool interruptPending() override { return pic_.pending(); }
     uint8_t interruptAcknowledge() override;
     uint8_t *directPage(uint32_t addr, bool write) override;
+    int takeWaitClocks() override;
 
     // An AT holds the 21st address line low until software opens the gate.
     bool a20() const { return kbc_.a20() || (port92_ & 0x02); }
@@ -111,6 +113,7 @@ private:
     SystemRoms roms_;
     const bool at_;               // an 80286 or 80386 machine with the AT's board
     const bool i386_;
+    bool recompiling_ = false;
     std::vector<uint8_t> ram_;    // base memory, then extended memory
     size_t baseBytes_ = 0;
     std::vector<uint8_t> shadow_; // RAM at C8000-FFFFF in place of the ROMs; empty if not used
@@ -146,6 +149,7 @@ private:
     bool refreshToggle_ = false;
     std::array<uint8_t, 16> pages_{};  // the AT's page registers, readable and all 8 bits
     int cpuHz_ = kClockHz;
+    int batch_ = 0;                    // CPU clocks the recompiler may run between looks at the devices
     int64_t cpuPhase_ = 0;             // CPU clocks not yet converted, times kClockHz
     int pitPhase_ = 0;
     int ioWait_ = 1;                   // CPU clocks the board adds to an I/O cycle

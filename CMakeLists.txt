@@ -37,6 +37,7 @@ add_library(fluxbox-core STATIC
     src/core/machine.cpp
     src/core/pic8259.cpp
     src/core/pit8253.cpp
+    src/core/recompiler386.cpp
     src/core/roms.cpp
     src/core/serial_devices.cpp
     src/core/uart8250.cpp

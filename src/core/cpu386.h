@@ -11,9 +11,12 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <type_traits>
 
 namespace fb {
+
+class Recompiler386;
 
 class Cpu386 {
 public:
@@ -40,7 +43,8 @@ public:
         uint16_t limit = 0;
     };
 
-    explicit Cpu386(CpuBus &bus) : bus_(bus) { reset(); }
+    explicit Cpu386(CpuBus &bus);
+    ~Cpu386();
 
     void reset();
 
@@ -48,7 +52,18 @@ public:
     // or one interrupt entry) and returns the clock cycles it took.
     int step();
 
-    void setWaitStates(int perMemoryCycle) { waitStates_ = perMemoryCycle; }
+    // Translates the program into code for the host, if this host can run such code.
+    // From then on use run(), which has the same results and clock counts as step().
+    static bool canRecompile();
+    bool enableRecompiler();
+    // Executes instructions for about `clocks` and returns the clocks they took. It
+    // comes back early around every port access, so that the board can bring its
+    // devices up to date. The coprocessor has been ticked for the clocks returned.
+    int run(int clocks);
+    // Something other than this processor wrote to a page known from directPage().
+    void memoryWritten(const uint8_t *page, uint32_t offset);
+
+    void setWaitStates(int perMemoryCycle);
     void attach(Fpu *fpu) { fpu_ = fpu; }  // an 80387
     // Holds the BUSY pin active besides the coprocessor itself, as the AT's board
     // does after an error.
@@ -80,6 +95,10 @@ public:
     void loadRealSegment(int reg, uint16_t selector);
 
 private:
+    friend class Recompiler386;
+    friend class Compiler386;
+    friend struct Recompiled386;
+
     struct Fault {
         uint8_t vector;
         bool hasCode;
@@ -102,11 +121,14 @@ private:
     // --- linear memory ----------------------------------------------------
     // Works as a translation lookaside buffer and, without paging, as a cache of
     // the board's answers to directPage().
+    struct CodePage;  // a page that the recompiler has translated code from
+    static constexpr uint32_t kNoPage = 0x800;  // matches nothing, not even with the lowest bits of an address
     struct TlbEntry {
-        uint32_t page = 1;  // linear; 1 matches nothing
+        uint32_t page = kNoPage;  // linear
         uint32_t physical = 0;
         uint8_t *host = nullptr;       // for reads
         uint8_t *hostWrite = nullptr;  // for writes
+        CodePage *code = nullptr;
         uint8_t rights = 0;
     };
     enum : uint8_t { UserRead = 1, UserWrite = 2, SystemWrite = 4 };
@@ -185,6 +207,7 @@ private:
     template <typename T> void multiply(T v, bool isSigned);
     template <typename T> T multiplyInto(T a, T b);
     template <typename T> void divide(T divisor, bool isSigned);
+    template <typename T> void divideFlags(T remainder, T divisor, bool negative);
     bool condition(int cc) const;
     void popFlags(uint32_t v, bool wide, bool fromIret = false);
     int iopl() const { return s.eflags >> 12 & 3; }
@@ -263,7 +286,12 @@ private:
     void setCr0(uint32_t v);
     void escape(uint8_t op);
     bool coprocessorBusy();
-    int finishTiming();
+    int finishTiming() const { return duration(clocks_, busCycles_, length_, waitStates_); }
+    static int duration(int clocks, int busCycles, int length, int waitStates);
+    void beginInstruction();
+    int runInstruction();
+    int repeatString(int budget);
+    int repeatBlock(int budget);
 
     // Undo log for faulting instructions: the registers are saved before every
     // instruction, the rest only by those that change it before they are done.
@@ -300,6 +328,34 @@ private:
     uint32_t eaOff_ = 0;
     int clocks_ = 0;
     int busCycles_ = 0;
+    uint8_t stringOp_ = 0;   // the opcode of a repeated string instruction
+    uint32_t repEnd_ = 0;    // the address after it
+
+    // What code made by the recompiler reads and writes besides the state above.
+    struct FastTlbEntry {
+        uint32_t readPage = kNoPage, writePage = kNoPage;  // linear; kNoPage if accesses have to take the long way
+        uint64_t addend = 0;                   // from linear to host addresses
+    };
+    struct FastSegment {
+        int64_t readLimit = -1, writeLimit = -1;  // -1 if accesses have to take the long way
+        uint32_t base = 0;
+    };
+    struct Generated {
+        FastTlbEntry tlb[2][kTlbSize];  // for the supervisor and for level 3
+        FastSegment seg[6];
+        uint32_t mode = 0;       // what the current code was translated for
+        int32_t left = 0;        // clocks
+        uint32_t flags = 0;      // arithmetic flags: OF in bit 0, the low byte of EFLAGS in bits 8-15
+        uint32_t deferred = 0;   // these operands still have to be turned into flags
+        uint32_t operandA = 0, operandB = 0, operandC = 0;
+        uint32_t scratch = 0;
+        uint32_t eip = 0, next = 0, before = 0, cost = 0;  // for a call to the interpreter
+        int32_t link = -1;       // the jump that left the generated code
+        bool leave = false;      // translated code may not go on
+        bool yield = false;      // the board has to look at its devices
+    };
+    Generated gen_;
+    std::unique_ptr<Recompiler386> recompiler_;
 };
 
 } // namespace fb

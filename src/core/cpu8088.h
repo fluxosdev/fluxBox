@@ -34,6 +34,9 @@ public:
     // The host's copy of a 4 KB page of plain memory, so that the 80386 can skip the
     // calls above; null if accesses must go through them. ROM is not writable.
     virtual uint8_t *directPage(uint32_t, bool /*write*/) { return nullptr; }
+    // The processor clocks that accesses since the last call have to wait for the bus.
+    // Asking takes over counting them.
+    virtual int takeWaitClocks() { return 0; }
 };
 
 class Cpu8088 {

@@ -5,7 +5,7 @@
 // Options: --pc | --xt | --clone | --at | --286 | --386, --bios KEY | --bios-file FILE, --mhz N, --ram KB,
 //          --mda | --cga | --ega | --vga, --video-bios FILE, --drives N, --fda FILE, --fdb FILE, --protect,
 //          --drive-type 360|720|1200|1440 (both drives), --hd0 FILE, --hd1 FILE,
-//          --fpu (8087, 80287 or 80387), --mouse 1|2, --serial 1|2 (nothing attached), --record 1|2=FILE, --cmos FILE
+//          --fpu (8087, 80287 or 80387), --recompiler (for the 80386), --mouse 1|2, --serial 1|2 (nothing attached), --record 1|2=FILE, --cmos FILE
 // Actions, run in order:
 //   wait=SECONDS          emulate for that long
 //   until=TEXT[@SECONDS]  run until TEXT is on screen; fail after SECONDS (60)
@@ -132,6 +132,7 @@ int main(int argc, char **argv)
         else if (a == "--video-bios") config.customVideoBios = value();
         else if (a == "--mhz") config.cpuMhz = std::atoi(value().c_str());
         else if (a == "--fpu") config.fpu = true;
+        else if (a == "--recompiler") config.recompiler = true;
         else if (a == "--ega") config.video = fb::VideoType::Ega;
         else if (a == "--vga") config.video = fb::VideoType::Vga;
         else if (a == "--cmos") config.cmosFile = value();

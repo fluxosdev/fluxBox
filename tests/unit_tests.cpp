@@ -844,11 +844,13 @@ void testConfigFiles(const QDir &dir)
     clone.machine.machine = fb::MachineType::Generic386;
     clone.machine.bios = fb::BiosVersion::SeaBios;
     clone.machine.cpuMhz = 40;
+    clone.machine.recompiler = true;
     clone.machine.ramKb = 16384;
     clone.machine.video = fb::VideoType::Vga;
     const QString cloneFile = dir.filePath("386.fluxbox");
     CHECK(saveConfig(cloneFile, clone, error) && loadConfig(cloneFile, b, error));
     CHECK(b.machine.machine == fb::MachineType::Generic386 && b.machine.bios == fb::BiosVersion::SeaBios);
+    CHECK(b.machine.recompiler);
     CHECK(b.machine.cpuMhz == 40 && b.machine.ramKb == 16384 && b.machine.video == fb::VideoType::Vga);
     CHECK(loadConfig(file, b, error));
 

@@ -1,7 +1,10 @@
 #include "cpu386.h"
 
+#include "recompiler386.h"
+
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <utility>
 
 namespace fb {
@@ -43,6 +46,33 @@ template <typename T> void store(uint8_t *p, T v)
 template <typename T> uint32_t signExtend(T v) { return uint32_t(int32_t(std::make_signed_t<T>(v))); }
 } // namespace
 
+Cpu386::Cpu386(CpuBus &bus) : bus_(bus) { reset(); }
+Cpu386::~Cpu386() = default;
+
+bool Cpu386::canRecompile() { return Recompiler386::supported(); }
+
+bool Cpu386::enableRecompiler()
+{
+    if (!recompiler_)
+        recompiler_ = Recompiler386::create(*this);
+    return recompiler_ != nullptr;
+}
+
+int Cpu386::run(int clocks) { return recompiler_ ? recompiler_->run(clocks) : step(); }
+
+void Cpu386::memoryWritten(const uint8_t *page, uint32_t offset)
+{
+    if (recompiler_)
+        recompiler_->written(page, offset);
+}
+
+void Cpu386::setWaitStates(int perMemoryCycle)
+{
+    waitStates_ = perMemoryCycle;
+    if (recompiler_)
+        recompiler_->flush();
+}
+
 void Cpu386::reset()
 {
     // Address lines A20-A31 stay high until the first far jump.
@@ -58,6 +88,8 @@ void Cpu386::reset()
     s.idt = {0, 0x03FF};
     s.gdt = {0, 0xFFFF};
     halted_ = shutdown_ = inhibitInterrupts_ = inRep_ = waiting_ = false;
+    if (recompiler_)
+        recompiler_->flush();
     flushTlb();
 }
 
@@ -86,8 +118,10 @@ void Cpu386::loadRealSegment(int reg, uint16_t selector)
 void Cpu386::flushTlb()
 {
     for (TlbEntry &e : tlb_)
-        e.page = 1;
+        e.page = kNoPage;
     codePage_ = 1;
+    if (recompiler_)
+        recompiler_->unmapped();
 }
 
 void Cpu386::pageFault(uint32_t linear, bool present, bool write, bool user)
@@ -134,7 +168,9 @@ void Cpu386::fillTlb(TlbEntry &e, uint32_t linear, bool write, bool user)
         rights = uint8_t((both & 4 ? UserRead : 0) | (used & 0x40 ? SystemWrite | ((both & 6) == 6 ? UserWrite : 0) : 0));
         clocks_ += 5;
     }
-    e = {page, physical, bus_.directPage(physical, false), bus_.directPage(physical, true), rights};
+    e = {page, physical, bus_.directPage(physical, false), bus_.directPage(physical, true), nullptr, rights};
+    if (recompiler_)
+        recompiler_->mapped(e);
 }
 
 inline Cpu386::TlbEntry &Cpu386::translate(uint32_t linear, bool write, bool user)
@@ -173,6 +209,8 @@ template <typename T> void Cpu386::writeLinear(uint32_t a, T v, bool user)
         busCycles_ += (a & 3) + sizeof(T) > 4 ? 2 : 1;
         if (e.hostWrite) {
             store<T>(e.hostWrite + at, v);
+            if (e.code)
+                recompiler_->written(*e.code, at, sizeof(T));
             return;
         }
         for (uint32_t i = 0; i < sizeof(T); ++i)
@@ -225,6 +263,7 @@ void Cpu386::checkPort(uint16_t port, int size)
 template <typename T> T Cpu386::in(uint16_t port)
 {
     ++busCycles_;
+    gen_.yield = true;
     if constexpr (sizeof(T) == 1) {
         return bus_.ioRead(port);
     } else if constexpr (sizeof(T) == 2) {
@@ -238,6 +277,7 @@ template <typename T> T Cpu386::in(uint16_t port)
 template <typename T> void Cpu386::out(uint16_t port, T v)
 {
     ++busCycles_;
+    gen_.yield = true;
     if constexpr (sizeof(T) == 1) {
         bus_.ioWrite(port, v);
     } else if constexpr (sizeof(T) == 2) {
@@ -560,6 +600,8 @@ template <typename T> T Cpu386::doubleShift(T to, T from, unsigned count, bool l
 template <typename T> void Cpu386::multiplyFlags(T a, T b, bool isSigned, bool large)
 {
     using Signed = std::make_signed_t<T>;
+    gen_.operandA = a;  // for the recompiler, which may want the flags again
+    gen_.operandB = b;
     const bool negative = isSigned && Signed(b) < 0;
     const T bitsLeft = negative ? T(-b) : b;
     int steps = std::max(std::bit_width(bitsLeft), negative ? std::countr_zero(b) + 4 : 3);
@@ -596,6 +638,17 @@ template <typename T> T Cpu386::multiplyInto(T a, T b)
     return T(r);
 }
 
+// Those of an IDIV; `negative` is about the dividend.
+template <typename T> void Cpu386::divideFlags(T remainder, T divisor, bool negative)
+{
+    gen_.operandA = remainder;
+    gen_.operandB = divisor;
+    gen_.operandC = negative ? ~0u : 0;
+    const bool same = negative == (std::make_signed_t<T>(divisor) < 0);
+    const T last = remainder || !negative ? remainder : T(same ? divisor : T(-divisor));
+    alu<T>(same ? 5 : 0, last, divisor);
+}
+
 template <typename T> void Cpu386::divide(T divisor, bool isSigned)
 {
     constexpr int bits = kBits<T>;
@@ -630,9 +683,7 @@ template <typename T> void Cpu386::divide(T divisor, bool isSigned)
         }
         quotient = T(negative ? 0 - q : q);
         remainder = T(value < 0 ? 0 - left : left);
-        const bool same = (value < 0) == (by < 0);
-        const T last = remainder || value >= 0 ? remainder : T(same ? divisor : T(-divisor));
-        alu<T>(same ? 5 : 0, last, divisor);
+        divideFlags<T>(remainder, divisor, value < 0);
     } else {
         if (T(n >> bits) >= divisor) {
             uint64_t partial = n >> bits;
@@ -1362,6 +1413,7 @@ void Cpu386::rollBack()
 // Reports a fault, escalating to a double fault and then to shutdown.
 void Cpu386::deliver(Fault f)
 {
+    gen_.leave = true;
     auto contributory = [](uint8_t v) { return v == 0 || (v >= 10 && v <= 13); };
     for (;;) {
         std::copy_n(s.regs, 8, savedRegs_);
@@ -1393,24 +1445,28 @@ void Cpu386::deliver(Fault f)
 // Execution
 // ---------------------------------------------------------------------------
 
-int Cpu386::finishTiming()
+int Cpu386::duration(int clocks, int busCycles, int length, int waitStates)
 {
-    const int waits = busCycles_ * waitStates_;
+    const int waits = busCycles * waitStates;
     // The bus also has to bring in the code, four bytes at a time.
-    const int bus = (busCycles_ + (length_ + 3) / 4) * (2 + waitStates_);
-    return std::max({clocks_ + waits, bus, 1});
+    const int bus = (busCycles + (length + 3) / 4) * (2 + waitStates);
+    return std::max({clocks + waits, bus, 1});
 }
 
-int Cpu386::step()
+void Cpu386::beginInstruction()
 {
     clocks_ = busCycles_ = length_ = 0;
-    if (shutdown_)
-        return 16;
-
     std::copy_n(s.regs, 8, savedRegs_);
     savedFlags_ = s.eflags;
     savedAll_ = false;
     startIp_ = s.eip;
+}
+
+int Cpu386::step()
+{
+    if (shutdown_)
+        return 16;
+    beginInstruction();
     if (!std::exchange(inhibitInterrupts_, false) && flag(IF) && bus_.interruptPending()) {
         halted_ = false;
         inRep_ = false;  // EIP already points at the whole string instruction
@@ -1426,7 +1482,11 @@ int Cpu386::step()
     }
     if (halted_)
         return 16;
+    return runInstruction();
+}
 
+int Cpu386::runInstruction()
+{
     const bool trap = flag(TF);
     const bool continuing = std::exchange(inRep_, false);
     segOverride_ = -1;
@@ -1465,7 +1525,7 @@ int Cpu386::step()
         else
             execute<uint16_t>(op);
         if (inRep_)
-            s.eip = startIp_;
+            repEnd_ = std::exchange(s.eip, startIp_);
         else if (op != 0xCF)
             s.eflags &= ~uint32_t(RF);
         if (std::exchange(waiting_, false)) {
@@ -1488,6 +1548,92 @@ int Cpu386::step()
         deliver({1, false, 0});
     }
     return finishTiming();
+}
+
+// Goes on with a repeated string instruction, just like step() would but without
+// decoding it again, which has to be done if it overwrites itself. Returns the clocks used.
+int Cpu386::repeatString(int budget)
+{
+    int used = 0;
+    try {
+        while (inRep_ && used < budget && !gen_.leave && !gen_.yield) {
+            if (const int clocks = repeatBlock(budget - used)) {
+                used += clocks;
+                continue;
+            }
+            beginInstruction();
+            if (stringOp_ & 1) {
+                if (operand32_)
+                    stringOp<uint32_t, uint32_t>(stringOp_);
+                else
+                    stringOp<uint16_t, uint16_t>(stringOp_);
+            } else {
+                stringOp<uint8_t, uint32_t>(stringOp_);
+            }
+            used += finishTiming() + bus_.takeWaitClocks();
+        }
+        if (!inRep_) {
+            s.eip = repEnd_;
+            s.eflags &= ~uint32_t(RF);
+        }
+    } catch (const Fault &f) {
+        inRep_ = false;
+        rollBack();
+        s.eip = startIp_;
+        deliver(f);
+        used += finishTiming() + bus_.takeWaitClocks();
+    }
+    return used;
+}
+
+// As many iterations of REP MOVS or REP STOS as plain memory allows; 0 if none.
+int Cpu386::repeatBlock(int budget)
+{
+    const bool moves = (stringOp_ & 0xFE) == 0xA4;
+    if ((!moves && (stringOp_ & 0xFE) != 0xAA) || flag(DF))
+        return 0;
+    const uint32_t size = stringOp_ & 1 ? operand32_ ? 4 : 2 : 1;
+    const int cost = duration(moves ? 4 : 5, moves ? 2 : 1, 0, waitStates_);
+    uint32_t count = std::min(index(ECX), uint32_t((budget + cost - 1) / cost));
+    // Shortens the block to what one page holds and finds that page.
+    auto page = [&](int seg, uint32_t off, bool write) -> uint8_t * {
+        const Segment &g = s.seg[seg];
+        const uint32_t a = g.base + off;
+        const TlbEntry &e = tlb_[(a >> 12) % kTlbSize];
+        const uint8_t need = write ? userLevel() ? UserWrite : SystemWrite : userLevel() ? UserRead : 0;
+        uint8_t *const host = write ? e.hostWrite : e.host;
+        if (a % size || (g.access & 0x9E) != 0x92 || off > g.limit || e.page != (a & kPageMask)
+            || (e.rights & need) != need || !host || (write && e.code))
+            return nullptr;
+        // Neither the limit nor the largest index may be passed on the way.
+        const uint32_t last = std::min(g.limit, addressMask()) - off;
+        const uint32_t room = std::min(0x1000 - (a & 0xFFF), last < 0xFFF ? last + 1 : 0x1000);
+        count = std::min(count, room / size);
+        return host + (a & 0xFFF);
+    };
+    const uint32_t si = index(ESI), di = index(EDI);
+    uint8_t *const to = page(ES, di, true);
+    const uint8_t *const from = moves && to ? page(dataSeg(), si, false) : nullptr;
+    if (!to || (moves && !from) || count < 2)
+        return 0;
+    const size_t bytes = size_t(count) * size;
+    if (moves && (to + bytes <= from || from + bytes <= to)) {
+        std::memcpy(to, from, bytes);
+    } else {
+        // An overlapping copy repeats what it has just written.
+        for (size_t i = 0; i < bytes; i += size) {
+            if (size == 4) store<uint32_t>(to + i, moves ? load<uint32_t>(from + i) : s.regs[EAX]);
+            else if (size == 2) store<uint16_t>(to + i, moves ? load<uint16_t>(from + i) : reg<uint16_t>(EAX));
+            else to[i] = moves ? from[i] : reg<uint8_t>(EAX);
+        }
+    }
+    if (moves)
+        setIndex(ESI, si + uint32_t(bytes));
+    setIndex(EDI, di + uint32_t(bytes));
+    const uint32_t left = index(ECX) - count;
+    setIndex(ECX, left);
+    inRep_ = left != 0;
+    return int(count) * cost;
 }
 
 bool Cpu386::coprocessorBusy()
@@ -1648,6 +1794,7 @@ template <typename T, typename W> void Cpu386::stringOp(uint8_t op)
 {
     const uint32_t delta = flag(DF) ? 0 - uint32_t(sizeof(T)) : uint32_t(sizeof(T));
     const bool repeating = rep_ != RepNone;
+    stringOp_ = op;
     if (repeating) {
         if (length_)
             clocks_ += 5;
@@ -2399,5 +2546,14 @@ template <typename W> void Cpu386::execute(uint8_t op)
     default: fault(6);  // F1h
     }
 }
+
+// Used by the recompiler as well.
+#define FLAG_FUNCTIONS(T) \
+    template void Cpu386::multiplyFlags<T>(T, T, bool, bool); \
+    template void Cpu386::divideFlags<T>(T, T, bool);
+FLAG_FUNCTIONS(uint8_t)
+FLAG_FUNCTIONS(uint16_t)
+FLAG_FUNCTIONS(uint32_t)
+#undef FLAG_FUNCTIONS
 
 } // namespace fb

@@ -19,6 +19,8 @@ constexpr uint32_t kExtendedBase = 0x100000;
 constexpr size_t kDriveTable = 0x3FF;  // drive types in the 62X0822 ROM
 constexpr size_t kDriveEntry = 16;
 constexpr size_t kAtDriveTable = 0xE401;  // drive types in an AT BIOS, from type 1
+// How far the recompiler may get ahead of the devices, in bus clocks: about 3 microseconds.
+constexpr int kBatchClocks = 16;
 } // namespace
 
 Machine::Machine(const MachineConfig &config, SystemRoms roms)
@@ -62,6 +64,12 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
         cpu286_.setWaitStates(1);
         // Boards for the faster 386s came with a cache.
         cpu386_.setWaitStates(config_.clockMhz() > 20 ? 0 : 1);
+        batch_ = int(int64_t(kBatchClocks) * cpuHz_ / kClockHz);
+        if (i386_ && config_.recompiler) {
+            recompiling_ = cpu386_.enableRecompiler();
+            if (!recompiling_)
+                diskErrors_.push_back("The recompiler does not work on this computer. The 80386 is interpreted instead.");
+        }
         // 8-bit cycles take four extra clocks of an 8 MHz bus, 16-bit ones just one.
         ioWait_ = std::max(4, config_.clockMhz() / 2);
         fdc_.setHighDensity(true);
@@ -455,9 +463,10 @@ void Machine::run(int64_t clocks)
     while (clock_ < end) {
         int elapsed;
         if (at_) {
-            const int cpuClocks = (i386_ ? cpu386_.step() : cpu286_.step()) + std::exchange(waitStates_, 0);
+            const int ran = recompiling_ ? cpu386_.run(batch_) : i386_ ? cpu386_.step() : cpu286_.step();
+            const int waits = std::exchange(waitStates_, 0), cpuClocks = ran + waits;
             if (fpu_)
-                updateFpu(cpuClocks);
+                updateFpu(recompiling_ ? waits : cpuClocks);  // the recompiler has ticked it already
             cpuPhase_ += int64_t(cpuClocks) * kClockHz;
             elapsed = int(cpuPhase_ / cpuHz_);
             cpuPhase_ -= int64_t(elapsed) * cpuHz_;
@@ -623,6 +632,8 @@ uint8_t *Machine::directPage(uint32_t addr, bool write)
     return within(roms_.video, kVideoRomBase);
 }
 
+int Machine::takeWaitClocks() { return std::exchange(waitStates_, 0); }
+
 uint8_t Machine::busRead(uint32_t addr)
 {
     if (addr >= 0xA0000 && addr < kVideoRomBase) {
@@ -634,14 +645,18 @@ uint8_t Machine::busRead(uint32_t addr)
 
 void Machine::busWrite(uint32_t addr, uint8_t value)
 {
+    auto store = [&](Bytes &bytes, size_t at) {
+        bytes[at] = value;
+        cpu386_.memoryWritten(&bytes[at & ~size_t(0xFFF)], uint32_t(at & 0xFFF));
+    };
     if (addr < baseBytes_) {
-        ram_[addr] = value;
+        store(ram_, addr);
     } else if (addr >= kExtendedBase) {
         const size_t at = addr - kExtendedBase + baseBytes_;
         if (at < ram_.size())
-            ram_[at] = value;
+            store(ram_, at);
     } else if (addr >= kShadowBase && !shadow_.empty()) {
-        shadow_[addr - kShadowBase] = value;
+        store(shadow_, addr - kShadowBase);
     } else if (addr >= 0xA0000 && addr < kVideoRomBase && video_->decodesMemory(addr)) {
         wait(video_->memoryWaitStates());
         video_->memWrite(addr, value);

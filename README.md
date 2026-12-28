@@ -9,7 +9,7 @@ machines, [SeaBIOS](https://www.seabios.org) for the 386. No BIOS call is interc
 
 | Part | PC, PC/XT and XT clone | PC/AT, generic 286 and generic 386 |
 | --- | --- | --- |
-| CPU | Intel 8088 at 4.77 MHz, with undocumented opcodes and a prefetch queue timing model | Intel 80286 with real and protected mode, 6 or 8 MHz on the AT, 6 to 25 MHz on the generic 286; Intel 80386DX with paging and virtual 8086 mode, 16 to 40 MHz |
+| CPU | Intel 8088 at 4.77 MHz, with undocumented opcodes and a prefetch queue timing model | Intel 80286 with real and protected mode, 6 or 8 MHz on the AT, 6 to 25 MHz on the generic 286; Intel 80386DX with paging and virtual 8086 mode, 16 to 40 MHz, with an optional dynamic recompiler |
 | Math coprocessor | Optional Intel 8087, with its interrupt wired to the NMI | Optional Intel 80287 at two thirds of the processor's clock, or 80387 on the 386, with IRQ 13 |
 | System board | 8259 interrupt controller, 8253 timer, 8237 DMA, 8255 ports, DIP switches, PC speaker | Two 8259s, 8254 timer, two 8237s, 8042 keyboard controller, MC146818 clock and CMOS memory, PC speaker |
 | Floppy | NEC 765 adapter, up to two drives, 160K to 720K `.img` files | The same with 360K, 1.2M, 720K and 1.44M drives |
@@ -97,6 +97,9 @@ rounded correctly, so the last digit of a logarithm or tangent can differ from t
 - An empty floppy drive delays starting from the hard disk by about two seconds.
 - The board has no chipset registers, no cache and no PCI bus. A **custom BIOS** taken from a real 386 board usually
   stops early, because it was made for that board's chipset.
+- **Recompiler**, under **Settings > System**, translates 80386 code into code for the host's processor, so that
+  emulation takes less of the host's time. It is off by default and needs an x86-64 host. Instructions take the same
+  number of clocks as without it, but interrupts may arrive a few microseconds later.
 
 ### Hard disks
 
@@ -149,7 +152,8 @@ ctest --test-dir build -j 8
 ```
 
 The unit tests and the boot tests of Atlas 286 and SeaBIOS always run, as do the GLaBIOS floppy tests if NASM is
-installed. CMake options enable the rest:
+installed. The `recompiler` tests run random programs on the 80386 interpreter and the recompiler and compare the results.
+CMake options enable the rest:
 
 - `-DFLUXBOX_ROM_DIR=<folder>` boots every BIOS revision through its self test into BASIC and exercises the floppy
   controller.
