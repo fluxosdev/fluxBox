@@ -169,3 +169,9 @@ CMake options enable the rest:
 
 `fluxbox-headless` runs a scripted machine without a window; its options are listed at the top of
 `tests/headless.cpp`.
+
+## AI disclaimer
+
+fluxBox is entirely vibe-coded: its code and tests were written by [Claude](https://claude.com/claude-code), Anthropic's AI
+assistant, from a person's prompts. AI-written code can contain mistakes, so check anything you rely on, and keep
+backups of disk images you care about.
