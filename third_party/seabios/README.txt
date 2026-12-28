@@ -1,5 +1,5 @@
 SeaBIOS 1.16.3 - https://www.seabios.org - https://github.com/coreboot/seabios
-Built for fluxBox's generic 386 PC, with small changes (fluxbox.patch):
+Built for fluxBox's generic 386 and 486 PCs, with small changes (fluxbox.patch):
   seabios-1.16.3-fluxbox.bin     the system BIOS, 128 KB
   seavgabios-1.16.3-fluxbox.bin  SeaVGABIOS, the ROM of the VGA adapter
 The changes: no BSWAP instruction, which came with the 486; a video ROM that is

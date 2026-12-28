@@ -39,7 +39,8 @@ const BiosInfo &biosInfo(BiosVersion v)
 bool BiosInfo::fits(MachineType m) const
 {
     return m == machine || (m == MachineType::Generic286 && machine == MachineType::At5170 && !isAtlas(version))
-           || (m == MachineType::Generic386 && version == BiosVersion::Atlas286);
+           || (m == MachineType::Generic386 && version == BiosVersion::Atlas286)
+           || (m == MachineType::Generic486 && version == BiosVersion::SeaBios);
 }
 
 bool isAtlas(BiosVersion v) { return v == BiosVersion::AtlasAt || v == BiosVersion::Atlas286; }
@@ -50,13 +51,18 @@ bool isCompaq(BiosVersion v)
            || v == BiosVersion::Compaq1989Apr;
 }
 
-bool MachineConfig::hasCompaqBoard() const { return is386() && customBios.empty() && isCompaq(bios); }
+bool MachineConfig::hasCompaqBoard() const
+{
+    return machine == MachineType::Generic386 && customBios.empty() && isCompaq(bios);
+}
 
 int MachineConfig::clockMhz() const
 {
     if (cpuMhz)
         return cpuMhz;
-    return biosInfo(is386() && !isCompaq(bios) ? BiosVersion::SeaBios : bios).mhz;
+    if (is486())
+        return 66;
+    return biosInfo(is32Bit() && !isCompaq(bios) ? BiosVersion::SeaBios : bios).mhz;
 }
 
 BiosVersion defaultBios(MachineType machine)
@@ -67,7 +73,7 @@ BiosVersion defaultBios(MachineType machine)
     case MachineType::XtClone: return BiosVersion::GlaClone;
     case MachineType::At5170: return BiosVersion::At1985Nov;
     case MachineType::Generic286: return BiosVersion::Atlas286;
-    case MachineType::Generic386: break;
+    case MachineType::Generic386: case MachineType::Generic486: break;
     }
     return BiosVersion::SeaBios;
 }
@@ -100,6 +106,8 @@ std::vector<int> cpuSpeeds(MachineType machine, int maxMhz)
         speeds = {6, 8, 10, 12, 16, 20, 25};
     else if (machine == MachineType::Generic386)
         speeds = {16, 20, 25, 33, 40};
+    else if (machine == MachineType::Generic486)
+        speeds = {25, 33, 50, 66, 100};
     std::erase_if(speeds, [maxMhz](int mhz) { return maxMhz && mhz > maxMhz; });
     return speeds;
 }
@@ -175,9 +183,25 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
 
     if (c.serial[0].type == SerialType::Mouse && c.serial[1].type == SerialType::Mouse)
         issues.push_back({true, "Only one serial port can have the mouse."});
+    else if (c.hasPs2Mouse() && (c.serial[0].type == SerialType::Mouse || c.serial[1].type == SerialType::Mouse))
+        issues.push_back({true, "The machine can have a PS/2 mouse or a serial mouse, but not both."});
     for (size_t i = 0; i < c.serial.size(); ++i)
         if (c.serial[i].type == SerialType::File && c.serial[i].file.empty())
             issues.push_back({true, "COM" + std::to_string(i + 1) + ": choose the file to record to."});
+
+    if (const SoundBlasterConfig &s = c.soundBlaster; s.fitted) {
+        if (s.port < 0x210 || s.port > 0x260 || s.port % 16)
+            issues.push_back({true, "The Sound Blaster's ports start at 210h, 220h, 230h, 240h, 250h or 260h."});
+        if (s.irq != 2 && s.irq != 3 && s.irq != 5 && s.irq != 7)
+            issues.push_back({true, "The Sound Blaster can use IRQ 2, 3, 5 or 7."});
+        const char *other = s.irq == 3 && c.serial[1].type != SerialType::None ? "COM2"
+                            : s.irq == 5 && !c.isAt() && c.hasHardDisk() ? "the hard disk adapter"
+                            : s.irq == 2 && (c.video == VideoType::Ega || c.video == VideoType::Vga) ? "the display adapter"
+                                                                                                     : nullptr;
+        if (other)
+            issues.push_back({false, "The Sound Blaster and " + std::string(other) + " both use IRQ "
+                                         + std::to_string(s.irq) + ". Choose another one if either does not work."});
+    }
     return issues;
 }
 
@@ -190,11 +214,15 @@ bool sameHardware(const MachineConfig &a, const MachineConfig &b)
     auto samePort = [](const SerialConfig &x, const SerialConfig &y) {
         return x.type == y.type && x.file == y.file;
     };
+    auto sameSound = [](const SoundBlasterConfig &x, const SoundBlasterConfig &y) {
+        return x.fitted == y.fitted && (!x.fitted || (x.port == y.port && x.irq == y.irq));
+    };
     return a.machine == b.machine && a.bios == b.bios && a.customBios == b.customBios && a.ramKb == b.ramKb
            && a.cpuMhz == b.cpuMhz && a.fpu == b.fpu
-           && (a.recompiler == b.recompiler || !a.is386()) && a.video == b.video && a.customVideoBios == b.customVideoBios
+           && (a.recompiler == b.recompiler || !a.is32Bit()) && a.video == b.video && a.customVideoBios == b.customVideoBios
            && a.floppyDrives == b.floppyDrives && a.floppyType(0) == b.floppyType(0)
            && a.floppyType(1) == b.floppyType(1) && a.romDirectory == b.romDirectory
+           && a.hasPs2Mouse() == b.hasPs2Mouse() && sameSound(a.soundBlaster, b.soundBlaster)
            && samePort(a.serial[0], b.serial[0]) && samePort(a.serial[1], b.serial[1])
            && sameDisk(a.hardDisks[0], b.hardDisks[0]) && sameDisk(a.hardDisks[1], b.hardDisks[1]);
 }

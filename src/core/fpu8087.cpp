@@ -1380,6 +1380,16 @@ bool Fpu::synchronizes(unsigned opcode)
     return !((opcode >> 8 == 1 || opcode >> 8 == 5) && (form == 6 || form == 7));
 }
 
+// The clocks here are the 8087's. Later models are quicker by about these factors.
+int Fpu::busyTime() const
+{
+    switch (model_) {
+    case Model::I80387: return clocks_ / 3;
+    case Model::I80486: return clocks_ < 150 ? clocks_ / 8 : clocks_ * 2 / 5;
+    default: return clocks_;
+    }
+}
+
 bool Fpu::execute(unsigned opcode, uint8_t *data, const Pointers &at)
 {
     const unsigned group = opcode >> 8, form = opcode >> 3 & 7;
@@ -1408,7 +1418,7 @@ bool Fpu::execute(unsigned opcode, uint8_t *data, const Pointers &at)
     // Control instructions take little time, and software reads the status word
     // right after some of them, so they never leave the busy bit set.
     if (!control)
-        busy_ += clocks_ * numerator_ / denominator_ / (is387() ? 3 : 1);  // the 387 is about that much quicker
+        busy_ += busyTime() * numerator_ / denominator_;
     return store;
 }
 

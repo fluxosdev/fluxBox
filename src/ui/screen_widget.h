@@ -31,7 +31,7 @@ public:
     void setMouseCaptured(bool on);
 
 signals:
-    void keyChanged(uint8_t scancode, bool pressed);
+    void keyChanged(uint16_t scancode, bool pressed);  // see pcScancode()
     void mouseMoved(int dx, int dy, int buttons);  // bit 0 left, bit 1 right
     void mouseCaptureChanged(bool captured);
     void fileDropped(const QString &path);
@@ -56,7 +56,7 @@ private:
     QImage image_;
     QList<QRgb> palette_;
     QString message_;
-    QHash<quint32, uint8_t> down_;
+    QHash<quint32, uint16_t> down_;
     bool smooth_ = true;
     bool mouseAttached_ = false, captured_ = false;
 };

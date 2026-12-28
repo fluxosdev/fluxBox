@@ -1,7 +1,7 @@
-// Runs random programs on the 80386's interpreter and on its recompiler at the same
-// time and compares registers, flags, clocks, memory and port accesses.
+// Runs random programs on the interpreter of the 80386 or 80486 and on its recompiler at
+// the same time and compares registers, flags, clocks, memory and port accesses.
 //
-//   recompiler_test [--programs N] [--seed N] [--mode real|flat|segments|paging]
+//   recompiler_test [--cpu 386|486] [--programs N] [--seed N] [--mode real|flat|segments|paging|user]
 //
 // Prints what went wrong first, with the program; exits non-zero if anything did.
 #include "core/cpu386.h"
@@ -55,14 +55,18 @@ struct Bus final : fb::CpuBus {
     }
 };
 
-enum class Mode { Real, Flat, Segments, Paging };
-const char *const kModes[] = {"real", "flat", "segments", "paging"};
+// User is flat as well, but not privileged; an 80486 may insist on aligned operands there.
+enum class Mode { Real, Flat, Segments, Paging, User };
+const char *const kModes[] = {"real", "flat", "segments", "paging", "user"};
+constexpr int kModeCount = 5;
+
+constexpr bool isBig(Mode mode) { return mode == Mode::Flat || mode == Mode::Paging || mode == Mode::User; }
 
 // Writes a program: mostly common instructions, with loops, changes to itself and,
 // now and then, any bytes at all.
 class Generator {
 public:
-    Generator(uint32_t seed, Mode mode) : random_(seed), mode_(mode), big_(mode == Mode::Flat || mode == Mode::Paging) {}
+    Generator(uint32_t seed, Mode mode, bool is486) : random_(seed), is486_(is486), big_(isBig(mode)) {}
 
     std::vector<uint8_t> program()
     {
@@ -172,6 +176,10 @@ private:
                 byte(uint8_t(random_()));
             return;
         }
+        if (is486_ && chance(6)) {
+            new486(wide, address32);
+            return;
+        }
         segmentPrefix();
         if (chance(big_ ? 4 : 12)) {
             byte(0x67);
@@ -279,10 +287,31 @@ private:
             byte(uint8_t(op + 1));
         }
     }
+    void new486(bool wide, bool address32)
+    {
+        static constexpr uint8_t ops[] = {0xB0, 0xB1, 0xB1, 0xC0, 0xC1, 0xC1};
+        const int what = int(below(20));
+        if (what < 9) {  // BSWAP
+            prefix(chance(90));
+            byte(0x0F), byte(uint8_t(0xC8 + below(8)));
+        } else if (what < 18) {  // CMPXCHG and XADD
+            const bool lock = chance(20);
+            if (lock) byte(0xF0);
+            prefix(wide);
+            byte(0x0F), byte(ops[below(6)]);
+            modRm(int(below(8)), address32, lock ? 100 : 60);
+        } else if (what == 18) {
+            static constexpr uint8_t system[] = {0x08, 0x09, 0xA2};  // INVD, WBINVD, CPUID
+            byte(0x0F), byte(system[below(3)]);
+        } else {  // INVLPG
+            byte(0x0F), byte(0x01);
+            modRm(7, address32, 100);
+        }
+    }
     void note() { patches_.push_back(uint32_t(out_.size())); }
 
     std::mt19937 random_;
-    const Mode mode_;
+    const bool is486_;
     const bool big_;
     int blocks_ = 0;
     std::vector<uint8_t> out_;
@@ -290,8 +319,13 @@ private:
 };
 
 struct Side {
+    explicit Side(bool is486 = false) : fpu(is486 ? fb::Fpu::Model::I80486 : fb::Fpu::Model::I80387)
+    {
+        if (is486)
+            cpu.become486(0x0435);
+    }
     Bus bus;
-    fb::Fpu fpu{fb::Fpu::Model::I80387};
+    fb::Fpu fpu;
     Cpu386 cpu{bus};
     int64_t clocks = 0;
 };
@@ -312,7 +346,8 @@ void putDescriptor(Bus &bus, uint32_t a, uint32_t base, uint32_t limit, uint8_t 
 
 void prepare(Side &side, uint32_t seed, Mode mode, const std::vector<uint8_t> &program)
 {
-    Generator g(seed ^ 0x5A5A5A5A, mode);
+    Cpu386 &cpu = side.cpu;
+    Generator g(seed ^ 0x5A5A5A5A, mode, cpu.is486());
     Bus &bus = side.bus;
     std::mt19937 noise(seed);
     for (uint32_t a = 0; a < kRam; a += 4)
@@ -321,7 +356,6 @@ void prepare(Side &side, uint32_t seed, Mode mode, const std::vector<uint8_t> &p
     bus.log = 0;
     bus.pending = false;
 
-    Cpu386 &cpu = side.cpu;
     side.fpu.reset();
     side.clocks = 0;
     cpu.attach(seed % 3 ? &side.fpu : nullptr);
@@ -333,8 +367,13 @@ void prepare(Side &side, uint32_t seed, Mode mode, const std::vector<uint8_t> &p
     cpu.s.regs[Cpu386::EDX] &= 0xFFFF;
     cpu.s.eflags = Cpu386::AlwaysSet | (g.number() & 0x8D5) | (g.chance(50) ? uint32_t(Cpu386::IF) : 0);
 
+    if (cpu.is486() && seed % 4 > 1)
+        cpu.s.cr0 |= Cpu386::NE;
+    if (cpu.is486() && seed % 4 & 1)
+        cpu.s.cr0 |= Cpu386::WP;
+
     // Faults end the program. Interrupt 20h counts and returns.
-    const bool protectedMode = mode != Mode::Real, big = mode == Mode::Flat || mode == Mode::Paging;
+    const bool protectedMode = mode != Mode::Real, big = isBig(mode);
     const uint32_t handlers = protectedMode ? kTables + 0x800 : 0x800;
     for (int i = 0; i < 16; ++i)
         bus.ram[handlers + uint32_t(i)] = 0xF4;
@@ -363,7 +402,12 @@ void prepare(Side &side, uint32_t seed, Mode mode, const std::vector<uint8_t> &p
         put32(bus, kIdt + v * 8, 0x080000 | (to & 0xFFFF));
         put32(bus, kIdt + v * 8 + 4, (to & 0xFFFF0000) | 0x8E00);
     }
-    cpu.s.gdt = {kTables, 0x37};
+    putDescriptor(bus, kTables + 0x38, 0, 0xFFFFFFFF, 0xFB, true);  // the same for the user
+    putDescriptor(bus, kTables + 0x40, 0, 0xFFFFFFFF, 0xF3, true);
+    putDescriptor(bus, kTables + 0x48, kTables + 0x900, 0x67, 0x8B, false);  // task state
+    put32(bus, kTables + 0x904, 0x27000);  // ESP0 and SS0
+    put32(bus, kTables + 0x908, 0x10);
+    cpu.s.gdt = {kTables, 0x4F};
     cpu.s.idt = {kIdt, 48 * 8 - 1};
     cpu.s.cr0 |= Cpu386::PE;
     if (big) {
@@ -371,6 +415,18 @@ void prepare(Side &side, uint32_t seed, Mode mode, const std::vector<uint8_t> &p
         for (int seg : {int(Cpu386::DS), int(Cpu386::ES), int(Cpu386::FS), int(Cpu386::GS), int(Cpu386::SS)})
             cpu.s.seg[seg] = {0x10, 0x93, true, 0, 0xFFFFFFFF};
         cpu.s.eip = kCode;
+        if (mode == Mode::User) {
+            cpu.s.seg[Cpu386::CS] = {0x3B, 0xFB, true, 0, 0xFFFFFFFF};
+            for (int seg : {int(Cpu386::DS), int(Cpu386::ES), int(Cpu386::FS), int(Cpu386::GS), int(Cpu386::SS)})
+                cpu.s.seg[seg] = {0x43, 0xF3, true, 0, 0xFFFFFFFF};
+            cpu.s.task = {0x48, 0x8B, false, kTables + 0x900, 0x67};
+            cpu.s.cpl = 3;
+            cpu.s.eflags |= Cpu386::IOPL;
+            if (cpu.is486() && seed % 3) {
+                cpu.s.cr0 |= Cpu386::AM;
+                cpu.s.eflags |= Cpu386::AC;
+            }
+        }
     } else {
         cpu.s.seg[Cpu386::CS] = {0x18, 0x9B, false, kCode, seed % 5 ? 0xFFFF : uint32_t(program.size()) - 21};
         cpu.s.seg[Cpu386::DS] = {0x20, 0x93, false, 0x20000, 0x9FFF};
@@ -443,7 +499,7 @@ struct Totals { int64_t instructions = 0, halts = 0; };
 
 bool runProgram(Side &reference, Side &tested, uint32_t seed, Mode mode, Totals &totals)
 {
-    Generator generator(seed, mode);
+    Generator generator(seed, mode, tested.cpu.is486());
     const std::vector<uint8_t> program = generator.program();
     for (Side *side : {&reference, &tested})
         prepare(*side, seed, mode, program);
@@ -501,7 +557,8 @@ bool runProgram(Side &reference, Side &tested, uint32_t seed, Mode mode, Totals 
     }
     if (why.empty())
         return true;
-    std::printf("FAILED: --mode %s --seed %u:%s\n", kModes[int(mode)], seed, why.c_str());
+    std::printf("FAILED: --cpu %s --mode %s --seed %u:%s\n", tested.cpu.is486() ? "486" : "386", kModes[int(mode)], seed,
+                why.c_str());
     std::printf("  the program there:");
     for (uint32_t i = 0; i < 40 && sliceStart + i < kCodeSize; ++i)
         std::printf(" %02X", reference.bus.ram[kCode + sliceStart + i]);
@@ -548,12 +605,14 @@ int main(int argc, char **argv)
     int programs = 1500;
     uint32_t first = 1;
     int only = -1;
+    bool is486 = false;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string option = argv[i], value = argv[i + 1];
         if (option == "--programs") programs = std::atoi(value.c_str());
         else if (option == "--seed") first = uint32_t(std::strtoul(value.c_str(), nullptr, 10));
+        else if (option == "--cpu") is486 = value == "486";
         else if (option == "--mode") {
-            for (int m = 0; m < 4; ++m)
+            for (int m = 0; m < kModeCount; ++m)
                 if (value == kModes[m]) only = m;
         }
     }
@@ -561,13 +620,13 @@ int main(int argc, char **argv)
         std::puts("skipped: no recompiler for this processor");
         return 0;
     }
-    const auto reference = std::make_unique<Side>(), tested = std::make_unique<Side>();
+    const auto reference = std::make_unique<Side>(is486), tested = std::make_unique<Side>(is486);
     if (!tested->cpu.enableRecompiler()) {
         std::puts("FAILED: the system does not allow generated code");
         return 1;
     }
     int failures = !staysSmall();
-    for (int mode = 0; mode < 4; ++mode) {
+    for (int mode = 0; mode < kModeCount; ++mode) {
         if (only >= 0 && mode != only)
             continue;
         Totals totals;

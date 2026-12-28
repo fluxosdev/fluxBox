@@ -40,8 +40,10 @@ endif()
 # Random programs, on the interpreter and the recompiler at once.
 add_executable(recompiler_test recompiler_test.cpp)
 target_link_libraries(recompiler_test PRIVATE fluxbox-core)
-foreach(mode real flat segments paging)
-    add_test(NAME recompiler-${mode} COMMAND recompiler_test --mode ${mode} --programs 250)
+foreach(mode real flat segments paging user)
+    foreach(cpu 386 486)
+        add_test(NAME recompiler-${cpu}-${mode} COMMAND recompiler_test --cpu ${cpu} --mode ${mode} --programs 250)
+    endforeach()
 endforeach()
 
 add_executable(fluxbox-headless headless.cpp)
@@ -78,15 +80,40 @@ add_atlas_test(at-2048k --at --bios atlas-at --ram 2048 --cga)
 function(add_seabios_test name)
     expected_fpu(fpu ${ARGN})
     add_test(NAME seabios-${name} COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/seabios
-        --386 --vga ${ARGN} "until=SeaBIOS (version@10" "until=No bootable device@20" expect-ram=639 ${fpu}
+        --vga ${ARGN} "until=SeaBIOS (version@10" "until=No bootable device@20" expect-ram=639 ${fpu}
         ctrl-alt-del wait=1 "until=No bootable device@20")
     set_tests_properties(seabios-${name} PROPERTIES TIMEOUT 120)
 endfunction()
-add_seabios_test(1m-16mhz --ram 1024 --mhz 16)
-add_seabios_test(64m-40mhz --ram 65536 --mhz 40 --fpu --drives 2)
-add_seabios_test(no-floppy --ram 4096 --drives 0)
-add_seabios_test(recompiler-1m-16mhz --recompiler --ram 1024 --mhz 16)
-add_seabios_test(recompiler-64m-40mhz --recompiler --ram 65536 --mhz 40 --fpu --drives 2)
+add_seabios_test(1m-16mhz --386 --ram 1024 --mhz 16)
+add_seabios_test(64m-40mhz --386 --ram 65536 --mhz 40 --fpu --drives 2)
+add_seabios_test(no-floppy --386 --ram 4096 --drives 0)
+add_seabios_test(recompiler-1m-16mhz --386 --recompiler --ram 1024 --mhz 16)
+add_seabios_test(recompiler-64m-40mhz --386 --recompiler --ram 65536 --mhz 40 --fpu --drives 2)
+add_seabios_test(486sx --486 --ram 1024 --mhz 25 --ps2-mouse)
+add_seabios_test(486dx4 --486 --ram 65536 --mhz 100 --fpu --drives 2 --sb 220,5)
+add_seabios_test(recompiler-486sx --486 --recompiler --ram 1024 --mhz 25 --ps2-mouse)
+add_seabios_test(recompiler-486dx4 --486 --recompiler --ram 65536 --mhz 100 --fpu --drives 2 --sb 220,5)
+
+# A disk that tries the PS/2 mouse, the 101-key keyboard and the Sound Blaster. It needs
+# the GNU tools, but no linker.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_OBJCOPY AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+    set(devices ${CMAKE_CURRENT_BINARY_DIR}/devices_test)
+    add_custom_command(OUTPUT ${devices}.img
+        COMMAND ${CMAKE_CXX_COMPILER} -c -x assembler -o ${devices}.o ${CMAKE_CURRENT_SOURCE_DIR}/devices_test.s
+        COMMAND ${CMAKE_OBJCOPY} -O binary -j .text --pad-to 1474560 ${devices}.o ${devices}.img
+        DEPENDS devices_test.s VERBATIM)
+    add_custom_target(devices_test_image ALL DEPENDS ${devices}.img)
+    function(add_devices_test name)
+        add_test(NAME devices-${name} COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/seabios
+            --vga --ps2-mouse --sb 220,7 --drive-type 1440 --fda ${devices}.img ${ARGN}
+            "until=MOUSE READY@20" mouse=5,-3,1 "until=MOUSE READY 09 05 03@5"
+            "until=KEYS@5" key=148 key=57 "until=KEYS 48 E0 85 00@5"
+            "until=SOUND AA 01 05 PLAYED@5" until=DONE@5 expect-sound)
+        set_tests_properties(devices-${name} PROPERTIES TIMEOUT 120)
+    endfunction()
+    add_devices_test(486 --486)
+    add_devices_test(486-recompiler --486 --recompiler --mhz 100 --fpu)
+endif()
 
 # test386.asm (github.com/barotto/test386.asm) takes the place of the BIOS.
 if(FLUXBOX_TEST386)

@@ -29,7 +29,7 @@ std::filesystem::path resolvedPath(const QJsonValue &value, const QDir &base)
 }
 
 // Names used in configuration files, by enumerator.
-constexpr const char *kMachines[] = {"pc", "xt", "xt-clone", "at", "286", "386"};
+constexpr const char *kMachines[] = {"pc", "xt", "xt-clone", "at", "286", "386", "486"};
 constexpr const char *kVideo[] = {"mda", "cga", "ega", "vga"};
 constexpr const char *kFloppyTypes[] = {"", "360K", "1.2M", "720K", "1.44M"};
 constexpr const char *kSerial[] = {"none", "open", "mouse", "file"};
@@ -77,6 +77,9 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
     QJsonArray serial;
     for (const fb::SerialConfig &s : m.serial)
         serial.append(QJsonObject{{"device", kSerial[int(s.type)]}, {"file", storedPath(s.file, base)}});
+    QJsonObject sound;  // empty without a card
+    if (m.soundBlaster.fitted)
+        sound = {{"port", QString::number(m.soundBlaster.port, 16)}, {"irq", m.soundBlaster.irq}};
     const QJsonObject root{
         {"fluxBoxConfig", kFormatVersion},
         {"machine", kMachines[int(m.machine)]},
@@ -92,6 +95,8 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
         {"floppies", floppies},
         {"hardDisks", hardDisks},
         {"serial", serial},
+        {"ps2Mouse", m.ps2Mouse},
+        {"soundBlaster", sound},
         {"romDirectory", storedPath(m.romDirectory, base)},
         {"speedPercent", config.speedPercent},
         {"phosphor", config.phosphor},
@@ -195,6 +200,13 @@ bool loadConfig(const QString &file, EmulatorConfig &out, QString &error)
             return false;
         }
         port.file = resolvedPath(s["file"], base);
+    }
+
+    m.ps2Mouse = root["ps2Mouse"].toBool();
+    if (const QJsonObject sound = root["soundBlaster"].toObject(); !sound.isEmpty()) {
+        m.soundBlaster.fitted = true;
+        m.soundBlaster.port = sound["port"].toString("220").toInt(nullptr, 16);
+        m.soundBlaster.irq = sound["irq"].toInt(m.soundBlaster.irq);
     }
 
     c.speedPercent = qBound(0, root["speedPercent"].toInt(100), 1000);

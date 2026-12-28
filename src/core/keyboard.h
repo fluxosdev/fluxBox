@@ -6,11 +6,15 @@
 
 namespace fb {
 
+// The key of the first two keyboards that does the work of one that only the 101-key
+// keyboard has. Next to the left shift key, European ones have what is \ on the XT's.
+constexpr uint8_t oldKey(uint16_t scancode) { return scancode == 0x56 ? 0x2B : scancode & 0xFF; }
+
 class Keyboard {
 public:
     void reset();
 
-    void keyEvent(uint8_t scancode, bool pressed);
+    void keyEvent(uint16_t scancode, bool pressed);
 
     // Port B lines: clockEnable is PB6, clear is PB7.
     void setControl(bool clockEnable, bool clear);

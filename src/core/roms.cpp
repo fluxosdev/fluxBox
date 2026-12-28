@@ -164,7 +164,7 @@ const Bytes *RomLibrary::find(const std::string &id) const
 SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
 {
     SystemRoms out;
-    const size_t space = config.is386() ? 0x20000 : 0x10000;
+    const size_t space = config.is32Bit() ? 0x20000 : 0x10000;
     out.system.assign(space, 0xFF);
     out.present.assign(space / 0x2000, false);
 
@@ -203,7 +203,7 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
         } else {
             place(data, space - data.size());
             const std::string_view name = "SeaBIOS";
-            out.shadow = config.is386() && std::search(data.begin(), data.end(), name.begin(), name.end()) != data.end();
+            out.shadow = config.is32Bit() && std::search(data.begin(), data.end(), name.begin(), name.end()) != data.end();
         }
     } else if (config.bios == BiosVersion::SeaBios) {
         if (const Bytes *rom = library.find(bios.key))
@@ -302,10 +302,10 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
         if (!config.customVideoBios.empty()) {
             if (!readFile(config.customVideoBios, out.video) || !trimVideoRom(out.video))
                 out.missing.push_back("Custom VGA BIOS image (must exist and hold an adapter ROM of up to 32 KB)");
-        } else if (const Bytes *rom = library.find(config.is386() ? "seavgabios" : "vga")) {
+        } else if (const Bytes *rom = library.find(config.is32Bit() ? "seavgabios" : "vga")) {
             out.video = *rom;
             trimVideoRom(out.video);
-        } else if (config.is386()) {
+        } else if (config.is32Bit()) {
             out.missing.push_back("SeaVGABIOS (the seabios folder that comes with fluxBox)");
         } else {
             // SeaVGABIOS is written for the 80386.

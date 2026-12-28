@@ -1,10 +1,15 @@
-// Intel 80386DX interpreter: real, protected and virtual 8086 mode, paging, 16-
-// and 32-bit task switching.
+// Intel 80386DX and 80486 interpreter: real, protected and virtual 8086 mode, paging,
+// 16- and 32-bit task switching.
 //
 // Results, including most "undefined" flags, are checked against captures from a
 // real 80386. Timing uses Intel's published clock counts plus wait states and a
 // bus-bandwidth limit; it is close on average, not cycle exact. The debug
 // registers can be read and written, but breakpoints never trigger.
+//
+// The 80486 adds its own instructions, alignment checks, write protection for the
+// supervisor and coprocessor errors as exception 16. It leaves the same undefined flags
+// as the 80386. Its timing assumes that code and data are in the on-chip cache, which
+// is not emulated otherwise.
 #pragma once
 
 #include "cpu8088.h"
@@ -26,9 +31,13 @@ public:
         CF = 0x0001, PF = 0x0004, AF = 0x0010, ZF = 0x0040, SF = 0x0080, TF = 0x0100,
         IF = 0x0200, DF = 0x0400, OF = 0x0800, IOPL = 0x3000, NT = 0x4000,
         RF = 0x10000, VM = 0x20000,
+        AC = 0x40000, ID = 0x200000,  // 80486 only
         AlwaysSet = 0x0002
     };
-    enum Cr0 : uint32_t { PE = 1, MP = 2, EM = 4, TS = 8, ET = 16, PG = 0x80000000 };
+    enum Cr0 : uint32_t {
+        PE = 1, MP = 2, EM = 4, TS = 8, ET = 16, PG = 0x80000000,
+        NE = 0x20, WP = 0x10000, AM = 0x40000, NW = 0x20000000, CD = 0x40000000  // 80486 only
+    };
 
     // A segment register with its hidden descriptor cache.
     struct Segment {
@@ -46,6 +55,10 @@ public:
     explicit Cpu386(CpuBus &bus);
     ~Cpu386();
 
+    // Makes it an 80486 from the next reset on. `signature` is its family, model and
+    // stepping, as in CPUID.
+    void become486(uint16_t signature);
+    bool is486() const { return is486_; }
     void reset();
 
     // Executes one instruction (or one iteration of a REP string instruction,
@@ -67,7 +80,9 @@ public:
     void memoryWritten(const uint8_t *page, uint32_t offset);
 
     void setWaitStates(int perMemoryCycle);
-    void attach(Fpu *fpu) { fpu_ = fpu; }  // an 80387
+    void attach(Fpu *fpu) { fpu_ = fpu; }  // an 80387, or the 80486's own
+    // Whether coprocessor errors are exceptions, and not left to the board's interrupt.
+    bool handlesFpuErrors() const { return is486_ && (s.cr0 & NE); }
     // Holds the BUSY pin active besides the coprocessor itself, as the AT's board
     // does after an error.
     void holdBusy(bool on) { heldBusy_ = on; }
@@ -115,6 +130,17 @@ private:
     [[noreturn]] void gp(uint16_t code = 0) const { faultCode(13, code); }
     [[noreturn]] void pageFault(uint32_t linear, bool present, bool write, bool user);
 
+    // EFLAGS bits that only 32-bit operands reach.
+    uint32_t highFlags() const { return is486_ ? uint32_t(AC | ID) : 0; }
+    bool checksAlignment() const { return is486_ && s.cpl == 3 && (s.cr0 & AM) && (s.eflags & AC); }
+    void checkAlignment(uint32_t linear, uint32_t size, bool write, bool user)
+    {
+        if (user && (linear & (size - 1)) && checksAlignment()) {
+            translate(linear, write, user);  // page faults come first
+            throw Fault{17, true, 0};
+        }
+    }
+
     bool protectedMode() const { return s.cr0 & PE; }
     bool virtual86() const { return s.eflags & VM; }
     // Protected mode with real selectors: neither real nor virtual 8086 mode.
@@ -139,6 +165,7 @@ private:
 
     TlbEntry &translate(uint32_t linear, bool write, bool user);
     void fillTlb(TlbEntry &e, uint32_t linear, bool write, bool user);
+    void flushPage(uint32_t linear);
     uint32_t physicalRead32(uint32_t a);
     void physicalWrite8(uint32_t a, uint8_t v) { bus_.memWrite(a, v); }
     template <typename T> T readLinear(uint32_t a, bool user);
@@ -274,6 +301,10 @@ private:
     template <typename W> void jump(uint32_t ip);
     template <typename W> void execute(uint8_t op);
     template <typename W> void execute0F();
+    template <typename W> void execute486(uint8_t op);
+    template <typename T> void compareExchange();
+    template <typename T> void exchangeAdd();
+    void identify();
     template <typename T> void aluOp(int kind, int form);
     template <typename T> void aluImmediate(T b);
     template <typename T> void shiftGroup(uint8_t op);
@@ -289,8 +320,24 @@ private:
     void setCr0(uint32_t v);
     void escape(uint8_t op);
     bool coprocessorBusy();
-    int finishTiming() const { return duration(clocks_, busCycles_, length_, waitStates_); }
-    static int duration(int clocks, int busCycles, int length, int waitStates);
+
+    // --- timing -----------------------------------------------------------
+    int finishTiming() const { return duration(clocks_, busCycles_, length_); }
+    int duration(int clocks, int busCycles, int length) const;
+    // The clocks of an 80486 for an instruction, without those for prefixes and an index
+    // register. `op` is 1xxh after 0Fh. The code above counts for an 80386; where it knows
+    // both processors already the answer is kCounted, and where neither, kEstimated.
+    static int clocks486(unsigned op, int reg, bool memory, bool taken);
+    static constexpr int kCounted = -1, kEstimated = -2;
+    void settle486();
+    void estimate486() { if (is486_) clocks_ = clocks_ * 2 / 3; }
+    struct StringClocks {
+        uint8_t once, each, start;  // alone, for each time it is repeated, and once more for that
+    };
+    const StringClocks &stringClocks(uint8_t op) const;
+    // Of a multiplication, without those for the bits of the multiplier.
+    int multiplyClocks(bool memory) const { return is486_ ? 10 : memory ? 9 : 6; }
+
     void beginInstruction();
     int runInstruction();
     int repeatString(int budget);
@@ -303,6 +350,8 @@ private:
 
     CpuBus &bus_;
     Fpu *fpu_ = nullptr;
+    bool is486_ = false;
+    uint16_t signature_ = 0x0308;     // component and revision: an 80386DX, stepping D1
     bool heldBusy_ = false;
     int waitStates_ = 0;
     std::array<TlbEntry, kTlbSize> tlb_{};
@@ -330,7 +379,10 @@ private:
     int eaSeg_ = 0;
     uint32_t eaOff_ = 0;
     int clocks_ = 0;
+    int extraClocks_ = 0;    // the part of them that settle486() keeps
     int busCycles_ = 0;
+    unsigned opcode_ = 0;    // as for clocks486()
+    bool taken_ = false;     // it was a jump, and has jumped
     uint8_t stringOp_ = 0;   // the opcode of a repeated string instruction
     uint32_t repEnd_ = 0;    // the address after it
 

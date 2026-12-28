@@ -46,7 +46,7 @@ MainWindow::MainWindow() : audio_(std::make_unique<AudioOutput>())
     createActions();
     createStatusBar();
 
-    connect(screen_, &ScreenWidget::keyChanged, this, [this](uint8_t code, bool pressed) {
+    connect(screen_, &ScreenWidget::keyChanged, this, [this](uint16_t code, bool pressed) {
         if (thread_)
             thread_->post([=](fb::Machine &m) { m.key(code, pressed); });
     });
@@ -96,7 +96,9 @@ void MainWindow::createActions()
     power_ = machine->addAction(tr("Power &On"), this, [this] { thread_ ? powerOff() : void(powerOn()); });
     reset_ = machine->addAction(tr("&Reset (Power Cycle)"), this, &MainWindow::reset);
     ctrlAltDel_ = machine->addAction(tr("Send &Ctrl+Alt+Del"), QKeySequence("Ctrl+F12"), this,
-                                     &MainWindow::sendCtrlAltDel);
+                                     [this] { sendKeys({0x1D, 0x38, 0x53}); });
+    sendF11_ = machine->addAction(tr("Send F11"), this, [this] { sendKeys({0x57}); });
+    sendF12_ = machine->addAction(tr("Send F12"), this, [this] { sendKeys({0x58}); });
     pause_ = machine->addAction(tr("&Pause"));
     pause_->setShortcut(QKeySequence("F12"));
     pause_->setCheckable(true);
@@ -121,7 +123,7 @@ void MainWindow::createActions()
     releaseMouse_->setEnabled(false);
     machine->addSeparator();
     paste_ = machine->addAction(tr("&Type Clipboard Text"), this, &MainWindow::pasteText);
-    QAction *mute = machine->addAction(tr("M&ute Speaker"));
+    QAction *mute = machine->addAction(tr("M&ute Sound"));
     mute->setCheckable(true);
     connect(mute, &QAction::toggled, this, [this](bool on) { audio_->setMuted(on); });
     machine->addSeparator();
@@ -227,6 +229,8 @@ void MainWindow::updateUi()
     power_->setText(on ? tr("Power &Off") : tr("Power &On"));
     for (QAction *a : {reset_, pause_, ctrlAltDel_, paste_, screenshot_})
         a->setEnabled(on);
+    for (QAction *a : {sendF11_, sendF12_})  // older keyboards do not have them
+        a->setEnabled(on && m.is32Bit());
     for (QAction *a : speedGroup_->actions())
         a->setChecked(a->data().toInt() == config_.speedPercent);
     for (int i = 0; i < 2; ++i) {
@@ -241,13 +245,13 @@ void MainWindow::updateUi()
     lights_[2]->setVisible(m.hasHardDisk());
 
     const QString names[] = {tr("IBM PC"), tr("IBM PC/XT"), tr("XT clone"), tr("IBM PC/AT"), tr("Generic 286"),
-                             tr("Generic 386")};
+                             tr("Generic 386"), tr("Generic 486")};
     const QString adapters[] = {tr("MDA"), tr("CGA"), tr("EGA"), tr("VGA")};
     QString name = names[int(m.machine)];
     if (m.isAt())
         name = tr("%1, %2 MHz").arg(name).arg(m.clockMhz());
-    if (m.fpu)
-        name += QStringLiteral(", ") + m.fpuName();
+    if (m.fpu || m.is486())
+        name += QStringLiteral(", ") + (m.fpu ? m.fpuName() : "80486SX");
     machineLabel_->setText(tr("%1, %2 KB, %3").arg(name).arg(m.ramKb).arg(adapters[int(m.video)]));
     if (!on || pause_->isChecked())
         speedLabel_->setText(on ? tr("Paused") : tr("Off"));
@@ -521,14 +525,15 @@ void MainWindow::reset()
     thread_->post([](fb::Machine &m) { m.reset(); });
 }
 
-void MainWindow::sendCtrlAltDel()
+// Presses keys together and lets go of them a moment later.
+void MainWindow::sendKeys(const std::vector<uint16_t> &scancodes)
 {
     if (!thread_)
         return;
-    auto send = [this](bool pressed) {
+    auto send = [this, scancodes](bool pressed) {
         if (thread_)
-            thread_->post([pressed](fb::Machine &m) {
-                for (uint8_t code : {0x1D, 0x38, 0x53})
+            thread_->post([scancodes, pressed](fb::Machine &m) {
+                for (uint16_t code : scancodes)
                     m.key(code, pressed);
             });
     };

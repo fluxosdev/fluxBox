@@ -132,6 +132,11 @@ public:
     void group3(int op, int size, const Operand &to) { encode(size, size == 1 ? 0xF6 : 0xF7, op, to); }
     void incDec(bool down, int size, const Operand &to) { encode(size, size == 1 ? 0xFE : 0xFF, down, to); }
     void imul(int size, int to, const Operand &from) { encode(size, 0x1AF, to, from); }
+    void bswap(int reg)
+    {
+        if (reg & 8) byte(0x41);
+        byte(0x0F), byte(uint8_t(0xC8 | (reg & 7)));
+    }
     // op: 4 BT, 5 BTS, 6 BTR, 7 BTC
     void bitImm(int op, int size, const Operand &to, int bit) { encode(size, 0x1BA, op, to); byte(uint8_t(bit)); }
     void bit(int op, int size, const Operand &to, int bitReg) { encode(size, 0x183u | unsigned(op) << 3, bitReg, to); }

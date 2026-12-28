@@ -2,10 +2,11 @@
 //
 //   fluxbox-headless --roms DIR [options] action...
 //
-// Options: --pc | --xt | --clone | --at | --286 | --386, --bios KEY | --bios-file FILE, --mhz N, --ram KB,
+// Options: --pc | --xt | --clone | --at | --286 | --386 | --486, --bios KEY | --bios-file FILE, --mhz N, --ram KB,
 //          --mda | --cga | --ega | --vga, --video-bios FILE, --drives N, --fda FILE, --fdb FILE, --protect,
 //          --drive-type 360|720|1200|1440 (both drives), --hd0 FILE, --hd1 FILE,
-//          --fpu (8087, 80287 or 80387), --recompiler (for the 80386), --mouse 1|2, --serial 1|2 (nothing attached), --record 1|2=FILE, --cmos FILE
+//          --fpu (8087, 80287, 80387 or an 80486DX), --recompiler (for the 80386 and 80486), --mouse 1|2, --ps2-mouse,
+//          --serial 1|2 (nothing attached), --record 1|2=FILE, --sb PORT,IRQ (a Sound Blaster, such as 220,7), --cmos FILE
 // Actions, run in order:
 //   wait=SECONDS          emulate for that long
 //   until=TEXT[@SECONDS]  run until TEXT is on screen; fail after SECONDS (60)
@@ -14,7 +15,9 @@
 //   expect-disks=N        check the BIOS's hard disk count (0040:0075)
 //   expect-fpu=0|1        check the coprocessor bit of the BIOS's equipment word (0040:0010)
 //   expect-post=HH         check the last value an AT BIOS wrote to port 80h
-//   mouse=DX,DY[,BUTTONS] move the serial mouse
+//   mouse=DX,DY[,BUTTONS] move the mouse
+//   key=HEX               press and release a key by its scancode, plus 100 for the extended ones
+//   expect-sound          fail if the last second was silent
 //   text                  print the text screen
 //   ppm=FILE              save the display as a PPM image
 //   fda=FILE              swap the disk in drive A
@@ -24,6 +27,7 @@
 #include "core/ascii_keys.h"
 #include "core/machine.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -55,7 +59,7 @@ std::string screenText(const fb::Machine &m)
 
 void runSeconds(fb::Machine &m, double s) { m.run(int64_t(s * fb::Machine::kClockHz)); }
 
-void tap(fb::Machine &m, uint8_t code, bool shift = false)
+void tap(fb::Machine &m, uint16_t code, bool shift = false)
 {
     if (shift) m.key(0x2A, true);
     m.key(code, true);
@@ -128,11 +132,19 @@ int main(int argc, char **argv)
         else if (a == "--at") config.machine = fb::MachineType::At5170;
         else if (a == "--286") config.machine = fb::MachineType::Generic286;
         else if (a == "--386") config.machine = fb::MachineType::Generic386;
+        else if (a == "--486") config.machine = fb::MachineType::Generic486;
         else if (a == "--bios-file") config.customBios = value();
         else if (a == "--video-bios") config.customVideoBios = value();
         else if (a == "--mhz") config.cpuMhz = std::atoi(value().c_str());
         else if (a == "--fpu") config.fpu = true;
         else if (a == "--recompiler") config.recompiler = true;
+        else if (a == "--ps2-mouse") config.ps2Mouse = true;
+        else if (a == "--sb") {
+            unsigned port = 0;
+            if (std::sscanf(value().c_str(), "%x,%d", &port, &config.soundBlaster.irq) != 2) fail(a + " needs PORT,IRQ");
+            config.soundBlaster.port = int(port);
+            config.soundBlaster.fitted = true;
+        }
         else if (a == "--ega") config.video = fb::VideoType::Ega;
         else if (a == "--vga") config.video = fb::VideoType::Vga;
         else if (a == "--cmos") config.cmosFile = value();
@@ -167,7 +179,7 @@ int main(int argc, char **argv)
         } else fail("unknown option " + a);
     }
     if (!biosSet) config.bios = fb::defaultBios(config.machine);
-    if (config.isAt() && !ramSet) config.ramKb = config.is386() ? 4096 : 640;
+    if (config.isAt() && !ramSet) config.ramKb = config.is32Bit() ? 4096 : 640;
     if (!drivesSet && !config.floppies[1].image.empty()) config.floppyDrives = 2;
     for (fb::FloppyConfig &f : config.floppies) f.writeProtect = protect;
 
@@ -229,6 +241,15 @@ int main(int argc, char **argv)
             int dx = 0, dy = 0, buttons = 0;
             std::sscanf(arg.c_str(), "%d,%d,%d", &dx, &dy, &buttons);
             m.moveMouse(dx, dy, buttons);
+        } else if (verb == "key") {
+            tap(m, uint16_t(std::strtoul(arg.c_str(), nullptr, 16)));
+        } else if (verb == "expect-sound") {
+            m.takeAudio();
+            runSeconds(m, 1);
+            const std::vector<int16_t> samples = m.takeAudio();
+            const auto [low, high] = std::minmax_element(samples.begin(), samples.end());
+            if (samples.empty() || *high - *low < 1000) fail("FAILED: it is silent");
+            std::printf("sound from %d to %d\n", *low, *high);
         } else if (verb == "text") {
             std::printf("%s", screenText(m).c_str());
         } else if (verb == "ppm") {

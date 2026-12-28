@@ -10,7 +10,7 @@
 
 namespace fb {
 
-enum class MachineType { Pc5150, Xt5160, XtClone, At5170, Generic286, Generic386 };  // clones share the IBM hardware
+enum class MachineType { Pc5150, Xt5160, XtClone, At5170, Generic286, Generic386, Generic486 };  // clones share the IBM hardware
 enum class VideoType { Mda, Cga, Ega, Vga };
 
 enum class BiosVersion {
@@ -28,7 +28,7 @@ enum class BiosVersion {
     At1985Nov,  // 11/15/85, 5170 at 8 MHz, adds 1.44 MB drives
     AtlasAt,    // Atlas 286, open source, shipped with fluxBox: build for the 5170
     Atlas286,   // Atlas 286 for 286 clone boards
-    SeaBios,    // SeaBIOS, open source, shipped with fluxBox; needs a 386
+    SeaBios,    // SeaBIOS, open source, shipped with fluxBox; needs a 386 or 486
     Compaq1986Sep,  // 09/04/86, Compaq Deskpro 386; these come with that machine's memory board
     Compaq1988Jan,  // 01/28/88
     Compaq1988May,  // 05/10/88
@@ -55,13 +55,20 @@ struct SerialConfig {
     std::filesystem::path file;  // receives what the machine sends, for SerialType::File
 };
 
+// A Sound Blaster 1.0. Its jumpers choose the ports and the interrupt; it always uses DMA channel 1.
+struct SoundBlasterConfig {
+    bool fitted = false;
+    int port = 0x220;  // 210h to 260h
+    int irq = 7;       // 2, 3, 5 or 7
+};
+
 struct MachineConfig {
     MachineType machine = MachineType::Xt5160;
     BiosVersion bios = BiosVersion::Xt1982Nov;
     std::filesystem::path customBios;  // overrides `bios` when set
     int cpuMhz = 0;                    // 0 = what the machine and BIOS were made for
-    bool fpu = false;                  // a math coprocessor: 8087, 80287 or 80387, to go with the processor
-    bool recompiler = false;           // translate the 80386's programs into host code; other machines ignore it
+    bool fpu = false;                  // a math coprocessor to go with the processor; an 80486 without one is an SX
+    bool recompiler = false;           // translate a 386's or 486's programs into host code; other machines ignore it
     int ramKb = 256;
     VideoType video = VideoType::Cga;
     std::filesystem::path customVideoBios;  // overrides the EGA's or VGA's own ROM when set
@@ -69,17 +76,23 @@ struct MachineConfig {
     std::array<FloppyConfig, 2> floppies;
     std::array<HardDiskConfig, 2> hardDisks;
     std::array<SerialConfig, 2> serial;     // COM1, COM2
+    bool ps2Mouse = false;                  // ignored by boards without hasMousePort()
+    SoundBlasterConfig soundBlaster;
     std::filesystem::path romDirectory;
     std::filesystem::path cmosFile;         // keeps the AT's battery-backed memory; may be empty
 
     bool hasHardDisk() const { return !hardDisks[0].image.empty() || !hardDisks[1].image.empty(); }
-    // Built like an AT: an 80286 or 80386 with the AT's board.
-    bool isAt() const { return machine == MachineType::At5170 || machine == MachineType::Generic286 || is386(); }
-    bool is386() const { return machine == MachineType::Generic386; }
+    // Built like an AT: an 80286 or later with the AT's board.
+    bool isAt() const { return machine == MachineType::At5170 || machine == MachineType::Generic286 || is32Bit(); }
+    bool is32Bit() const { return machine == MachineType::Generic386 || is486(); }
+    bool is486() const { return machine == MachineType::Generic486; }
     // Compaq's BIOS drives the memory controller of the Deskpro 386, so the board gets one.
     bool hasCompaqBoard() const;
-    const char *fpuName() const { return is386() ? "80387" : isAt() ? "80287" : "8087"; }
-    // The clock of an 80286 or 80386 in MHz, with the default filled in.
+    // Has a connector for a PS/2 mouse next to the keyboard's.
+    bool hasMousePort() const { return is32Bit() && !hasCompaqBoard(); }
+    bool hasPs2Mouse() const { return ps2Mouse && hasMousePort(); }
+    const char *fpuName() const { return is486() ? "80486DX" : is32Bit() ? "80387" : isAt() ? "80287" : "8087"; }
+    // The clock of an 80286 or later in MHz, with the default filled in.
     int clockMhz() const;
     FloppyType floppyType(int drive) const
     {
@@ -98,7 +111,7 @@ struct BiosInfo {
     int mhz = 0;       // the clock an AT BIOS was made for
     int maxMhz = 0;    // IBM's stop with an error on a faster processor; 0 = no limit
 
-    // IBM's AT BIOSes also run on a compatible 286 board, and Atlas 286 on a 386.
+    // IBM's AT BIOSes also run on a compatible 286 board, Atlas 286 on a 386 and SeaBIOS on a 486.
     bool fits(MachineType m) const;
 };
 

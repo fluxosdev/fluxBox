@@ -1,9 +1,10 @@
-// Host keyboard events to 83-key XT scancodes.
+// Host keyboard events to scancodes of the PC's keyboards.
 #pragma once
 
 #include <cstdint>
 
 class QKeyEvent;
 
-// Returns 0 for keys the original keyboard does not have.
-uint8_t xtScancode(const QKeyEvent &event);
+// Returns the XT's code for a key, plus 100h for the keys that the 101-key keyboard has a
+// second time or that sends more for them. 0 for keys the machine does not get.
+uint16_t pcScancode(const QKeyEvent &event);

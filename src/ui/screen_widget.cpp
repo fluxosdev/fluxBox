@@ -130,7 +130,7 @@ bool ScreenWidget::event(QEvent *event)
 {
     // Claim everything the emulated keyboard has before menu shortcuts see it.
     if (event->type() == QEvent::ShortcutOverride) {
-        if (xtScancode(*static_cast<QKeyEvent *>(event))) {
+        if (pcScancode(*static_cast<QKeyEvent *>(event))) {
             event->accept();
             return true;
         }
@@ -140,12 +140,12 @@ bool ScreenWidget::event(QEvent *event)
 
 void ScreenWidget::keyPressEvent(QKeyEvent *event)
 {
-    const uint8_t code = xtScancode(*event);
+    const uint16_t code = pcScancode(*event);
     if (!code) {
         QWidget::keyPressEvent(event);
         return;
     }
-    // Host auto-repeat stands in for the XT keyboard's own typematic repeat.
+    // Host auto-repeat stands in for the emulated keyboard's own typematic repeat.
     down_[keyIdentity(*event)] = code;
     emit keyChanged(code, true);
 }
@@ -159,14 +159,14 @@ void ScreenWidget::keyReleaseEvent(QKeyEvent *event)
         QWidget::keyReleaseEvent(event);
         return;
     }
-    const uint8_t code = *it;
+    const uint16_t code = *it;
     down_.erase(it);
     emit keyChanged(code, false);
 }
 
 void ScreenWidget::releaseAllKeys()
 {
-    for (uint8_t code : std::as_const(down_))
+    for (uint16_t code : std::as_const(down_))
         emit keyChanged(code, false);
     down_.clear();
 }

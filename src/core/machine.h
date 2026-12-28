@@ -1,4 +1,4 @@
-// The complete PC, PC/XT, PC/AT or 386 clone: system board, adapters and their wiring.
+// The complete PC, PC/XT, PC/AT or 386 or 486 clone: system board, adapters and their wiring.
 #pragma once
 
 #include "config.h"
@@ -17,6 +17,7 @@
 #include "pit8253.h"
 #include "roms.h"
 #include "serial_devices.h"
+#include "sound_blaster.h"
 #include "speaker.h"
 #include "uart8250.h"
 #include "video.h"
@@ -47,10 +48,11 @@ public:
     void run(int64_t clocks);     // advance by at least this many bus clocks
     int64_t clock() const { return clock_; }
 
-    void key(uint8_t scancode, bool pressed);
-    // Relative motion of the serial mouse; button bit 0 is left, bit 1 right.
-    void moveMouse(int dx, int dy, int buttons) { if (mouse_) mouse_->move(dx, dy, buttons); }
-    bool hasMouse() const { return mouse_ != nullptr; }
+    // Scancodes of the XT, and Kbc8042::kExtended for the keys that came later.
+    void key(uint16_t scancode, bool pressed);
+    // Relative motion of the mouse; button bit 0 is left, bit 1 right, bit 2 the middle.
+    void moveMouse(int dx, int dy, int buttons);
+    bool hasMouse() const { return mouse_ || kbc_.hasMouse(); }
 
     bool insertFloppy(int drive, const std::filesystem::path &image, bool writeProtect,
                       std::string &error);
@@ -62,13 +64,13 @@ public:
     const std::vector<std::string> &diskErrors() const { return diskErrors_; }
 
     const VideoCard &video() const { return *video_; }
-    std::vector<int16_t> takeAudio() { return speaker_.take(); }
+    std::vector<int16_t> takeAudio();
     bool takeFloppyActivity(int drive) { return fdc_.takeActivity(drive); }
     bool takeHardDiskActivity() { return at_ ? ata_.takeActivity() : hdc_.takeActivity(); }
 
     uint8_t peek(uint32_t address) const;  // side-effect free
     uint16_t codeSegment() const;
-    uint32_t instructionPointer() const { return i386_ ? cpu386_.s.eip : at_ ? cpu286_.s.ip : cpu_.ip; }
+    uint32_t instructionPointer() const { return cpu32_ ? cpu386_.s.eip : at_ ? cpu286_.s.ip : cpu_.ip; }
     uint8_t postCode() const { return pages_[0]; }  // last value an AT BIOS wrote to port 80h
 
 private:
@@ -117,7 +119,7 @@ private:
     void tickVideo();
     void catchUp();
     void beforePortAccess();
-    bool halted() const { return i386_ ? cpu386_.halted() : at_ ? cpu286_.halted() : cpu_.halted(); }
+    bool halted() const { return cpu32_ ? cpu386_.halted() : at_ ? cpu286_.halted() : cpu_.halted(); }
     void skipIdle(int stepClocks, int64_t end);
     int quietClocks() const;
     void updateIrqs();
@@ -131,11 +133,13 @@ private:
     void writeXtBoard(uint16_t port, uint8_t v);
     uint8_t readCard(uint16_t port);
     void writeCard(uint16_t port, uint8_t v);
+    bool ownsFm(uint16_t port) const { return sound_ && (port & 0x3FE) == 0x388; }
+    bool ownsSound(uint16_t port) const { return sound_ && (port & 0x3F0) == config_.soundBlaster.port; }
 
     MachineConfig config_;
     SystemRoms roms_;
-    const bool at_;               // an 80286 or 80386 machine with the AT's board
-    const bool i386_;
+    const bool at_;               // an 80286, 80386 or 80486 machine with the AT's board
+    const bool cpu32_;
     bool recompiling_ = false;
     std::vector<uint8_t> ram_;    // base memory, then extended memory
     size_t baseBytes_ = 0;
@@ -155,6 +159,8 @@ private:
     Kbc8042 kbc_;
     CmosRtc cmos_;
     Speaker speaker_;
+    std::unique_ptr<SoundBlaster> sound_;       // null if there is none
+    std::vector<int16_t> beeps_, music_;        // not mixed yet
     Fdc765 fdc_;
     HdcXebec hdc_;
     HdcAta ata_;
@@ -167,7 +173,7 @@ private:
     bool fpuLatch_ = false;       // the AT keeps the processor waiting and IRQ 13 active
     bool nmiEnabled_ = false;     // port A0h of the PC and XT
     uint8_t portB_ = 0;
-    uint8_t port92_ = 0;          // the PS/2's fast A20 gate and reset, on 386 boards
+    uint8_t port92_ = 0;          // the PS/2's fast A20 gate and reset, on 386 and 486 boards
     bool gateOpen_ = false;       // a20(), as the processor last saw it
     uint8_t ppiControl_ = 0x9B;
     uint8_t switches1_ = 0, switches2_ = 0;

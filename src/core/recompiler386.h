@@ -1,4 +1,4 @@
-// Dynamic recompiler for the 80386: translates the program into x86-64 code.
+// Dynamic recompiler for the 80386 and 80486: translates the program into x86-64 code.
 //
 // It has the results and the clock counts of the interpreter in cpu386.cpp, which
 // stays in charge of everything out of the ordinary. Common instructions become host
@@ -60,6 +60,7 @@ public:
 
     void flush();     // forgets all translations
     void unmapped();  // the translation cache was emptied
+    void unmapped(const Cpu386::TlbEntry &e);
     void mapped(Cpu386::TlbEntry &e);
     void written(Cpu386::CodePage &page, uint32_t offset, uint32_t size);
     void written(const uint8_t *page, uint32_t offset);
@@ -102,6 +103,7 @@ private:
 
     Block *find();
     void updateMode();
+    void nextGeneration();
     Block &translate(const Key &key, const uint8_t *host, uint32_t limit);
     static void mark(const Block &b);
     void invalidate(Block &b);

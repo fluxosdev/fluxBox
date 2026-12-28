@@ -46,6 +46,7 @@ constexpr int64_t kChangeWindow = 10'000'000;
 constexpr uint32_t BigCode = 1, BigStack = 2, User = 4;
 constexpr uint32_t Limited = 8;  // the code segment ends before the largest possible address
 constexpr uint32_t FlatEs = 0x10, FlatSs = 0x20, FlatDs = 0x40;  // all 4 GB, from address 0
+constexpr uint32_t Aligned = 0x80;  // operands have to be, or there is an exception
 constexpr uint32_t ModeBits = 0xFF, Generation = 0x100;
 
 // Generated::deferred: 0, or one of these with the operand size in bits 4 and up.
@@ -116,7 +117,7 @@ private:
         unsigned op = 0;  // 0F xx is 1xxh
         Kind kind = Kind::Normal;
         bool wide = false, wideAddress = false, lock = false, repeat = false, hasModRm = false;
-        int override = -1;
+        int override = -1, prefixes = 0;
         int mod = 3, reg = 0, rm = 0;
         int base = -1, index = -1, scale = 0, seg = C::DS;
         uint32_t disp = 0, imm = 0;
@@ -167,7 +168,17 @@ private:
         return int32_t(static_cast<const char *>(member) - reinterpret_cast<const char *>(&cpu_));
     }
     bool mode(uint32_t bit) const { return block_.mode & bit; }
-    int cost(int clocks, int bus, int length) const { return C::duration(clocks, bus, length, waits_); }
+    int cost(int clocks, int bus, int length) const { return cpu_.duration(clocks, bus, length); }
+    // How long an instruction takes, given what it takes on an 80386.
+    int cost(const Insn &i, int clocks, int bus, bool taken = false) const
+    {
+        if (cpu_.is486_) {
+            const int fixed = C::clocks486(i.op, i.reg, i.memory(), taken);
+            clocks = fixed >= 0 ? fixed + i.prefixes + (i.index >= 0 && i.wideAddress)
+                     : fixed == C::kEstimated ? clocks * 2 / 3 : clocks;
+        }
+        return cost(clocks, bus, i.length);
+    }
 
     void bail(uint8_t *site) { bails_[current_].sites.push_back(site); }
     void address(const Insn &i);
@@ -280,6 +291,7 @@ bool Compiler386::decode(Insn &i, uint32_t offset)
         case 0xF2: case 0xF3: i.repeat = true; break;
         default: prefix = false; break;
         }
+        i.prefixes += prefix;
     }
     if (i.op == 0x0F)
         i.op = 0x100u | fetch();
@@ -332,10 +344,12 @@ bool Compiler386::decode(Insn &i, uint32_t offset)
                || op == 0xF4 || op == 0xFB) {
         i.kind = Kind::Interpret;
     } else if (op > 0xFF) {
-        i.hasModRm = op <= 0x103 || in(0x120, 0x126) || in(0x190, 0x19F) || (in(0x1A3, 0x1BF) && op != 0x1A8 && op != 0x1A9);
+        const bool new486 = cpu_.is486_ && (in(0x1B0, 0x1B1) || in(0x1C0, 0x1C1) || in(0x1C8, 0x1CF));
+        i.hasModRm = op <= 0x103 || in(0x120, 0x126) || in(0x190, 0x19F) || (in(0x1A3, 0x1BF) && op != 0x1A8 && op != 0x1A9)
+                     || in(0x1C0, 0x1C1);
         i.immSize = op == 0x1BA || op == 0x1A4 || op == 0x1AC ? 1 : 0;
         const bool known = in(0x100, 0x103) || in(0x190, 0x19F) || in(0x1A0, 0x1A1) || in(0x1A3, 0x1A5) || in(0x1A8, 0x1A9)
-                           || in(0x1AB, 0x1AD) || op == 0x1AF || in(0x1B2, 0x1B7) || in(0x1BA, 0x1BF);
+                           || in(0x1AB, 0x1AD) || op == 0x1AF || in(0x1B2, 0x1B7) || in(0x1BA, 0x1BF) || new486;
         if (!known || op == 0x1B2)
             i.kind = Kind::Interpret;  // control registers, LSS, invalid ones
     }
@@ -434,6 +448,8 @@ Compiler386::Use Compiler386::use(const Insn &i) const
     if ((op >= 0x88 && op <= 0x8B) || op == 0x86 || op == 0x87 || op == 0x8C || (op >= 0x90 && op <= 0x99)
         || (op >= 0xB0 && op <= 0xBF) || op == 0xFC || op == 0xFD || op == 0x1B6 || op == 0x1B7 || op == 0x1BE || op == 0x1BF)
         return op == 0x8C && i.reg > 5 ? Use::Observes : Use::Ignores;
+    if (op >= 0x1C8 && op <= 0x1CF)
+        return i.wide ? Use::Ignores : Use::Observes;
     switch (op) {
     case 0x84: case 0x85: case 0xA8: case 0xA9: return Use::Sets;
     case 0xF6: case 0xF7:
@@ -883,7 +899,7 @@ void Compiler386::multiply(const Insn &i)
 {
     const int size = i.opSize();
     const bool isSigned = i.reg == 5;
-    clocks_ += (i.memory() ? 3 : 0) + 7;
+    clocks_ += cpu_.multiplyClocks(i.memory()) + 1;
     loadRm(i, size, RCX);
     if (size < 4)
         isSigned ? a_.movsx(4, RCX, RCX, size) : a_.movzx(4, RCX, RCX, size);
@@ -913,7 +929,7 @@ void Compiler386::multiply(const Insn &i)
 void Compiler386::multiplyInto(const Insn &i)
 {
     const int size = i.size();
-    clocks_ += (i.memory() ? 3 : 0) + 7;
+    clocks_ += cpu_.multiplyClocks(i.memory()) + 1;
     loadRm(i, size, RCX);
     if (size < 4)
         a_.movsx(4, RCX, RCX, size);
@@ -1012,7 +1028,7 @@ void Compiler386::string(const Insn &i)
     const int size = i.opSize();
     const unsigned op = i.op & 0xFE;
     const bool reads = op != 0xAA, writes = op != 0xAC;
-    clocks_ += op == 0xA4 ? 7 : op == 0xAA ? 4 : 5;
+    clocks_ += cpu_.stringClocks(uint8_t(op)).once;
     auto pointer = [&](int reg) {
         i.wideAddress ? a_.mov(4, RAX, guest(reg)) : a_.movzx(4, RAX, guest(reg), 2);
     };
@@ -1224,19 +1240,19 @@ bool Compiler386::translate(const Insn &i)
                     a_.testImm(4, kFlags, kZf);
                     uint8_t *const taking = a_.jcc(op == 0xE1 ? NE : E);
                     a_.bind(skip);
-                    exitTo(i.next(), spent_ + cost(notTaken, 0, i.length));
+                    exitTo(i.next(), spent_ + cost(i, notTaken, 0));
                     a_.bind(taking);
-                    exitTo(target, spent_ + cost(taken, 0, i.length));
+                    exitTo(target, spent_ + cost(i, taken, 0, true));
                     return true;
                 }
             }
         } else if (conditional) {
             skip = a_.jcc(Condition(condition(int(op & 15)) ^ 1));
         }
-        exitTo(target, spent_ + cost(taken, bus, i.length));
+        exitTo(target, spent_ + cost(i, taken, bus, true));
         if (skip) {
             a_.bind(skip);
-            exitTo(i.next(), spent_ + cost(notTaken, 0, i.length));
+            exitTo(i.next(), spent_ + cost(i, notTaken, 0));
         }
         return true;
     }
@@ -1387,7 +1403,7 @@ bool Compiler386::translate(const Insn &i)
         stackAddress(0);
         access(C::SS, size, false, 1, !(mode(Limited) || (i.wide && !mode(BigCode))));
         a_.mov(size, RAX, at(RAX));
-        const int clocks = spent_ + cost(clocks_, 1, i.length);
+        const int clocks = spent_ + cost(i, clocks_, 1, true);
         prepareTarget(i);
         setStack(size + (op == 0xC2 ? int(i.imm & 0xFFFF) : 0));
         exitIndirect(clocks);
@@ -1507,7 +1523,7 @@ bool Compiler386::translate(const Insn &i)
         settleFlags();
         const bool calls = i.reg == 2;
         const bool checked = mode(Limited) || (i.wide && !mode(BigCode));
-        const int clocks = spent_ + cost(clocks_ + (i.index >= 0 && i.wideAddress ? 1 : 0), (mem ? 1 : 0) + (calls ? 1 : 0), i.length);
+        const int clocks = spent_ + cost(i, clocks_ + (i.index >= 0 && i.wideAddress ? 1 : 0), (mem ? 1 : 0) + (calls ? 1 : 0), true);
         if (mem) {
             accessRm(i, size, false, 1, !calls && !checked);
             a_.mov(size, RAX, at(RAX));
@@ -1556,6 +1572,12 @@ bool Compiler386::translate(const Insn &i)
             op < 0x1BE ? a_.movzx(size, guest(i.reg), rm, from) : a_.movsx(size, guest(i.reg), rm, from);
         return true;
     }
+    case 0x1C8: case 0x1C9: case 0x1CA: case 0x1CB: case 0x1CC: case 0x1CD: case 0x1CE: case 0x1CF:  // BSWAP
+        if (!i.wide)
+            return false;
+        clocks_ += 1;
+        a_.bswap(guest(op & 7));
+        return true;
     default: return false;
     }
 }
@@ -1637,7 +1659,7 @@ void Compiler386::compile()
                 bus += accesses_[n].extra;
             // Multiplications add the rest of their clocks when they run.
             auto clocks = [&](int cycles) {
-                return variable_ ? clocks_ + cycles * waits_ : cost(clocks_, cycles, i.length);
+                return variable_ ? clocks_ + cycles * waits_ : cost(i, clocks_, cycles);
             };
             b.cost = clocks(bus);
             for (size_t n = accesses; n < accesses_.size(); ++n)
@@ -1670,7 +1692,7 @@ void Compiler386::finish()
         const C::FastTlbEntry &fast = cpu_.gen_.tlb[x.user][0];
         const auto toInterpreter = [&](Condition cc) { bail(a_.jcc(cc)); };
         uint8_t *other = nullptr;
-        if (x.size > 1 && x.final) {
+        if (x.size > 1 && x.final && !mode(Aligned)) {
             // Not aligned, but within the page?
             a_.mov(4, RDX, RAX);
             a_.aluImm(AND, 4, RDX, kPageMask);
@@ -2092,7 +2114,7 @@ void Recompiler386::updateMode()
         segmentMode_ = flat | (cs.big ? BigCode : 0) | (cpu_.s.seg[C::SS].big ? BigStack : 0)
                        | (cs.limit == (cs.big ? 0xFFFFFFFF : 0xFFFF) ? 0 : Limited);
     }
-    g.mode = generation_ | segmentMode_ | (cpu_.userLevel() ? User : 0);
+    g.mode = generation_ | segmentMode_ | (cpu_.userLevel() ? User : 0) | (cpu_.checksAlignment() ? Aligned : 0);
 }
 
 // The block at the current address; null if the interpreter has to look at it first.
@@ -2224,7 +2246,21 @@ void Recompiler386::unmapped()
     for (auto &level : cpu_.gen_.tlb)
         for (C::FastTlbEntry &e : level)
             e.readPage = e.writePage = C::kNoPage;
-    // Entries of the jump table no longer say what is at their address.
+    nextGeneration();
+}
+
+void Recompiler386::unmapped(const C::TlbEntry &e)
+{
+    for (auto &level : cpu_.gen_.tlb) {
+        C::FastTlbEntry &f = level[size_t(&e - cpu_.tlb_.data())];
+        f.readPage = f.writePage = C::kNoPage;
+    }
+    nextGeneration();
+}
+
+// Entries of the jump table no longer say what is at their address.
+void Recompiler386::nextGeneration()
+{
     generation_ += Generation;
     if (!generation_)
         std::fill(jumps_.begin(), jumps_.end(), JumpEntry{});
@@ -2295,6 +2331,7 @@ Recompiler386::~Recompiler386() = default;
 int Recompiler386::run(int) { return 1; }
 void Recompiler386::flush() {}
 void Recompiler386::unmapped() {}
+void Recompiler386::unmapped(const Cpu386::TlbEntry &) {}
 void Recompiler386::mapped(Cpu386::TlbEntry &) {}
 void Recompiler386::written(Cpu386::CodePage &, uint32_t, uint32_t) {}
 void Recompiler386::written(const uint8_t *, uint32_t) {}

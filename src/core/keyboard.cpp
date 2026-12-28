@@ -11,10 +11,13 @@ void Keyboard::reset()
     *this = Keyboard();
 }
 
-void Keyboard::keyEvent(uint8_t scancode, bool pressed)
+void Keyboard::keyEvent(uint16_t scancode, bool pressed)
 {
+    const uint8_t key = oldKey(scancode);
+    if (!key || key > 0x53)
+        return;
     if (queue_.size() < 16)
-        queue_.push_back(uint8_t(scancode | (pressed ? 0 : 0x80)));
+        queue_.push_back(uint8_t(key | (pressed ? 0 : 0x80)));
     else if (queue_.back() != 0xFF)
         queue_.push_back(0xFF);  // the keyboard's own overrun code
 }

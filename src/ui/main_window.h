@@ -5,6 +5,7 @@
 #include <QMainWindow>
 
 #include <memory>
+#include <vector>
 
 class AudioOutput;
 class EmulatorThread;
@@ -46,7 +47,7 @@ private:
     void updateRecentMenu();
 
     void reset();
-    void sendCtrlAltDel();
+    void sendKeys(const std::vector<uint16_t> &scancodes);
     void pasteText();
     void typeNext();
     void setSpeed(int percent);
@@ -75,7 +76,7 @@ private:
     std::unique_ptr<AudioOutput> audio_;
     std::unique_ptr<EmulatorThread> thread_;
 
-    QAction *power_, *reset_, *pause_, *ctrlAltDel_, *paste_, *settings_, *open_, *save_;
+    QAction *power_, *reset_, *pause_, *ctrlAltDel_, *sendF11_, *sendF12_, *paste_, *settings_, *open_, *save_;
     QAction *screenshot_, *fullScreen_, *releaseMouse_;
     QActionGroup *speedGroup_;
     QMenu *recentMenu_;

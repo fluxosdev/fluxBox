@@ -57,6 +57,7 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
     tabs->addTab(createSystemPage(), tr("System"));
     tabs->addTab(createDisksPage(), tr("Disks"));
     tabs->addTab(createPortsPage(), tr("Ports"));
+    tabs->addTab(createSoundPage(), tr("Sound"));
     tabs->addTab(createRomsPage(), tr("ROMs"));
 
     auto *layout = new QVBoxLayout(this);
@@ -95,6 +96,10 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
         selectData(serial_[i].device, int(m.serial[i].type));
         setPath(serial_[i].file, m.serial[i].file);
     }
+    ps2Mouse_->setChecked(m.ps2Mouse);
+    soundBlaster_->setChecked(m.soundBlaster.fitted);
+    selectData(soundPort_, m.soundBlaster.port);
+    selectData(soundIrq_, m.soundBlaster.irq);
     setPath(romFolder_, m.romDirectory);
     searchedFolder_ = pathOf(romFolder_);
 
@@ -102,8 +107,10 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
         fillBiosList(fb::defaultBios(machine()));
         const fb::MachineConfig m = config().machine;
         if (m.isAt())  // what these machines were usually sold with, or better
-            fillRamList(std::max(m.is386() ? 4096 : 640, m.ramKb));
-        if (m.is386() && (m.video == fb::VideoType::Mda || m.video == fb::VideoType::Cga))
+            fillRamList(std::max(m.is32Bit() ? 4096 : 640, m.ramKb));
+        if (m.is486() && m.serial[0].type != fb::SerialType::Mouse && m.serial[1].type != fb::SerialType::Mouse)
+            ps2Mouse_->setChecked(true);
+        if (m.is32Bit() && (m.video == fb::VideoType::Mda || m.video == fb::VideoType::Cga))
             selectData(video_, int(fb::VideoType::Vga));
         fillCpuList(0);
         const bool clone = m.isAt() && m.machine != fb::MachineType::At5170;
@@ -117,8 +124,10 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
         refresh();
     });
     for (QComboBox *box : {cpu_, ram_, video_, floppyCount_, floppies_[0].type, floppies_[1].type, serial_[0].device,
-                          serial_[1].device})
+                          serial_[1].device, soundPort_, soundIrq_})
         connect(box, &QComboBox::currentIndexChanged, this, [this] { refresh(); });
+    for (QCheckBox *box : {ps2Mouse_, soundBlaster_})
+        connect(box, &QCheckBox::toggled, this, [this] { refresh(); });
     for (QLineEdit *edit : {customVideoBios_, hardDisks_[0].path, hardDisks_[1].path, serial_[0].file,
                             serial_[1].file})
         connect(edit, &QLineEdit::textChanged, this, [this] { refresh(); });
@@ -190,6 +199,7 @@ QWidget *SettingsDialog::createSystemPage()
     machine_->addItem(tr("IBM PC/AT (5170, 1984)"), int(fb::MachineType::At5170));
     machine_->addItem(tr("Generic 286 PC"), int(fb::MachineType::Generic286));
     machine_->addItem(tr("Generic 386 PC"), int(fb::MachineType::Generic386));
+    machine_->addItem(tr("Generic 486 PC"), int(fb::MachineType::Generic486));
     form->addRow(tr("Machine:"), machine_);
 
     bios_ = new QComboBox;
@@ -203,7 +213,7 @@ QWidget *SettingsDialog::createSystemPage()
     form->addRow(tr("Processor:"), cpu_);
     fpu_ = new QCheckBox;
     form->addRow(tr("Coprocessor:"), fpu_);
-    recompiler_ = new QCheckBox(tr("Translate 80386 code for this computer"));
+    recompiler_ = new QCheckBox(tr("Translate 80386 and 80486 code for this computer"));
     recompiler_->setToolTip(tr("Much faster than interpreting it. Interrupts can come a few microseconds later."));
     form->addRow(tr("Recompiler:"), recompiler_);
     ram_ = new QComboBox;
@@ -338,12 +348,37 @@ QWidget *SettingsDialog::createPortsPage()
         form->addRow(tr("File:"), row.fileRow);
         layout->addWidget(box);
     }
-    auto *note = new QLabel(tr("The mouse needs a driver in DOS, such as MOUSE.COM or CTMOUSE. Click in the machine's "
+    ps2Mouse_ = new QCheckBox(tr("PS/2 mouse next to the keyboard"));
+    layout->addWidget(ps2Mouse_);
+    auto *note = new QLabel(tr("A mouse needs a driver in DOS, such as MOUSE.COM or CTMOUSE. Click in the machine's "
                                "picture to use it; Ctrl+F11 or the middle button gives the mouse back to your "
                                "computer. A recording is added to the end of an existing file."));
     note->setWordWrap(true);
     layout->addWidget(note);
     layout->addStretch();
+    return page;
+}
+
+QWidget *SettingsDialog::createSoundPage()
+{
+    auto *page = new QWidget;
+    auto *form = new QFormLayout(page);
+    soundBlaster_ = new QCheckBox(tr("Sound Blaster 1.0"));
+    form->addRow(tr("Sound card:"), soundBlaster_);
+    soundPort_ = new QComboBox;
+    for (int port = 0x210; port <= 0x260; port += 0x10)
+        soundPort_->addItem(tr("%1h").arg(port, 0, 16), port);
+    form->addRow(tr("Ports from:"), soundPort_);
+    soundIrq_ = new QComboBox;
+    for (int irq : {2, 3, 5, 7})
+        soundIrq_->addItem(tr("IRQ %1").arg(irq), irq);
+    form->addRow(tr("Interrupt:"), soundIrq_);
+    form->addRow(tr("DMA:"), new QLabel(tr("Channel 1")));
+    auto *note = new QLabel(tr("Programs must be told the same settings. Many read them from the environment, for "
+                               "example after SET BLASTER=A220 I7 D1 T1 in AUTOEXEC.BAT. The card also has the "
+                               "AdLib's FM music and the Game Blaster's chips."));
+    note->setWordWrap(true);
+    form->addRow(note);
     return page;
 }
 
@@ -391,7 +426,8 @@ void SettingsDialog::fillRamList(int preferredKb)
     ram_->clear();
     int best = 0;
     for (int kb : fb::ramSizes(bios())) {
-        ram_->addItem(machine() == fb::MachineType::Generic386 && kb % 1024 == 0 ? tr("%1 MB").arg(kb / 1024)
+        const bool megabytes = machine() == fb::MachineType::Generic386 || machine() == fb::MachineType::Generic486;
+        ram_->addItem(megabytes && kb % 1024 == 0 ? tr("%1 MB").arg(kb / 1024)
                       : kb > 640 ? tr("%1 KB (640 KB and %2 KB extended)").arg(kb).arg(kb - 640)
                                  : tr("%1 KB").arg(kb), kb);
         if (kb <= preferredKb)
@@ -405,12 +441,17 @@ void SettingsDialog::fillCpuList(int preferredMhz)
     const QSignalBlocker blocker(cpu_);
     const fb::BiosInfo &info = fb::biosInfo(bios());
     cpu_->clear();
+    const char *const name = machine() == fb::MachineType::Generic486   ? "80486"
+                             : machine() == fb::MachineType::Generic386 ? "80386" : "80286";
     for (int mhz : fb::cpuSpeeds(machine(), customBios_->text().trimmed().isEmpty() ? info.maxMhz : 0))
-        cpu_->addItem(tr("%1, %2 MHz").arg(machine() == fb::MachineType::Generic386 ? "80386" : "80286").arg(mhz), mhz);
+        cpu_->addItem(tr("%1, %2 MHz").arg(name).arg(mhz), mhz);
     cpu_->setEnabled(cpu_->count() > 1);
     if (cpu_->count() == 0)
         cpu_->addItem(tr("8088, 4.77 MHz"), 0);
-    selectData(cpu_, preferredMhz ? preferredMhz : info.mhz);
+    fb::MachineConfig usual;
+    usual.machine = machine();
+    usual.bios = bios();
+    selectData(cpu_, preferredMhz ? preferredMhz : usual.is486() ? usual.clockMhz() : info.mhz);
 }
 
 EmulatorConfig SettingsDialog::config() const
@@ -443,6 +484,8 @@ EmulatorConfig SettingsDialog::config() const
         if (m.serial[i].type == fb::SerialType::File)
             m.serial[i].file = pathOf(serial_[i].file);
     }
+    m.ps2Mouse = ps2Mouse_->isChecked();
+    m.soundBlaster = {soundBlaster_->isChecked(), soundPort_->currentData().toInt(), soundIrq_->currentData().toInt()};
     m.romDirectory = pathOf(romFolder_);
     c.speedPercent = speed_->currentData().toInt();
     c.phosphor = phosphor_->currentData().toString();
@@ -454,8 +497,12 @@ void SettingsDialog::refresh(bool rescanRoms)
     fb::MachineConfig m = config().machine;
     m.romDirectory = searchedFolder_;
     phosphor_->setEnabled(m.video == fb::VideoType::Mda);
-    fpu_->setText(tr("Intel %1 math coprocessor").arg(m.fpuName()));
-    recompiler_->setEnabled(m.is386() && fb::Cpu386::canRecompile());
+    fpu_->setText(m.is486() ? tr("Built in (80486DX; without it, an 80486SX)")
+                            : tr("Intel %1 math coprocessor").arg(m.fpuName()));
+    recompiler_->setEnabled(m.is32Bit() && fb::Cpu386::canRecompile());
+    ps2Mouse_->setEnabled(m.hasMousePort());
+    soundPort_->setEnabled(m.soundBlaster.fitted);
+    soundIrq_->setEnabled(m.soundBlaster.fitted);
     bios_->setEnabled(m.customBios.empty());
     customVideoBios_->parentWidget()->setEnabled(m.video == fb::VideoType::Ega || m.video == fb::VideoType::Vga);
     for (size_t i = 0; i < floppies_.size(); ++i) {

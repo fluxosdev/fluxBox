@@ -1,4 +1,5 @@
-// Intel 8087, 80287 and 80387 math coprocessors.
+// Intel 8087, 80287 and 80387 math coprocessors, and the 80486's own unit, which is a
+// faster 80387.
 //
 // All arithmetic is done in software on the 80-bit format, so results do not
 // depend on the host. The first two models have projective infinity after FINIT,
@@ -14,7 +15,7 @@ namespace fb {
 
 class Fpu {
 public:
-    enum class Model { I8087, I80287, I80387 };
+    enum class Model { I8087, I80287, I80387, I80486 };
     enum Exception : uint8_t { I = 0x01, D = 0x02, Z = 0x04, O = 0x08, U = 0x10, P = 0x20 };
 
     // An 80-bit register: sign and exponent, then the significand with its explicit top bit.
@@ -77,7 +78,8 @@ private:
     struct Wide;
 
     static Num unpack(const Reg &r);
-    bool is387() const { return model_ == Model::I80387; }
+    bool is387() const { return model_ >= Model::I80387; }
+    int busyTime() const;
     bool masked(uint8_t exception);  // records it; true if the program masked it
     bool stackFault(bool overflow);
     bool propagate(Reg &nan);

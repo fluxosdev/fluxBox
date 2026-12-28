@@ -1,21 +1,22 @@
 # fluxBox
 
 A low-level emulator of the 1981 IBM PC (5150), the 1983 IBM PC/XT (5160), the 1984 IBM PC/AT (5170) and generic XT,
-286 and 386 clones, written in C++ with Qt 6.
+286, 386 and 486 clones, written in C++ with Qt 6.
 
 fluxBox emulates the chips and runs a real BIOS on them, either IBM's or an open-source one:
 [GLaBIOS](https://glabios.org) for the PC and XT, [Atlas 286](https://barelybooting.com/atlas286/) for the 286
-machines, [SeaBIOS](https://www.seabios.org) for the 386, which also runs Compaq's Deskpro 386 BIOS. No BIOS call is
-intercepted or replaced.
+machines, [SeaBIOS](https://www.seabios.org) for the 386 and 486. The 386 also runs Compaq's Deskpro 386 BIOS. No BIOS
+call is intercepted or replaced.
 
-| Part | PC, PC/XT and XT clone | PC/AT, generic 286 and generic 386 |
+| Part | PC, PC/XT and XT clone | PC/AT, generic 286, 386 and 486 |
 | --- | --- | --- |
-| CPU | Intel 8088 at 4.77 MHz, with undocumented opcodes and a prefetch queue timing model | Intel 80286 with real and protected mode, 6 or 8 MHz on the AT, 6 to 25 MHz on the generic 286; Intel 80386DX with paging and virtual 8086 mode, 16 to 40 MHz, with an optional dynamic recompiler |
-| Math coprocessor | Optional Intel 8087, with its interrupt wired to the NMI | Optional Intel 80287 at two thirds of the processor's clock, or 80387 on the 386, with IRQ 13 |
+| CPU | Intel 8088 at 4.77 MHz, with undocumented opcodes and a prefetch queue timing model | Intel 80286 with real and protected mode, 6 or 8 MHz on the AT, 6 to 25 MHz on the generic 286; Intel 80386DX with paging and virtual 8086 mode, 16 to 40 MHz; Intel 80486, 25 to 100 MHz; the last two with an optional dynamic recompiler |
+| Math coprocessor | Optional Intel 8087, with its interrupt wired to the NMI | Optional Intel 80287 at two thirds of the processor's clock, or 80387 on the 386, with IRQ 13; built into the 80486DX, and missing from the 80486SX |
 | System board | 8259 interrupt controller, 8253 timer, 8237 DMA, 8255 ports, DIP switches, PC speaker | Two 8259s, 8254 timer, two 8237s, 8042 keyboard controller, MC146818 clock and CMOS memory, PC speaker |
+| Keyboard | 83 keys | 84 keys; 101 keys on the 386 and 486, which can also have a PS/2 mouse |
 | Floppy | NEC 765 adapter, up to two drives, 160K to 720K `.img` files | The same with 360K, 1.2M, 720K and 1.44M drives |
 | Hard disk | IBM (Xebec) Fixed Disk Adapter, up to two `.img` disks of up to 136 MB | AT fixed disk controller with IDE commands, up to two `.img` disks of up to 528 MB |
-| Memory | 16 to 640 KB on the PC, 64 to 640 KB on the PC/XT | 256 KB to 8 MB, up to 64 MB on the 386 |
+| Memory | 16 to 640 KB on the PC, 64 to 640 KB on the PC/XT | 256 KB to 8 MB, up to 64 MB on the 386 and 486 |
 
 Every machine can have:
 
@@ -23,9 +24,10 @@ Every machine can have:
 | --- | --- |
 | Display | MDA or CGA, both driven by a 6845 stepped one character at a time, EGA with 256 KB on an Enhanced Color Display, or VGA with 256 KB |
 | Serial ports | COM1 and COM2 (8250), with a Microsoft serial mouse, a file that records the output, or nothing connected |
+| Sound card | Sound Blaster 1.0: digital sound by DMA, with ADPCM; the YM3812 (OPL2) of the AdLib; the Game Blaster's two SAA1099s |
 
-Not emulated: joysticks, cassette storage, CGA snow, CGA composite colour, Super VGA modes and the 386's breakpoint
-registers. Serial ports cannot be connected to the host's ports or to a network.
+Not emulated: joysticks, MIDI and sound input, cassette storage, CGA snow, CGA composite colour, Super VGA modes and the
+breakpoint registers of the 386 and 486. Serial ports cannot be connected to the host's ports or to a network.
 
 ## ROM images
 
@@ -34,10 +36,10 @@ folder under **Configuration > Settings > ROMs**. An installed 86Box ROM set is 
 recognised by their contents, so names do not matter.
 
 To start without IBM's ROMs, choose **GLaBIOS**, **Atlas 286** or **SeaBIOS** under **Configuration > Settings >
-BIOS**. All come with fluxBox and boot from a disk. The **Generic XT clone**, **Generic 286 PC** and **Generic 386 PC**
-need no IBM ROM to start. Some options still do: Cassette BASIC, a hard disk in a PC or XT, the EGA, and the VGA in
-anything but the 386, because the open-source VGA BIOS needs that processor. The generic 286 can also run IBM's AT
-BIOSes.
+BIOS**. All come with fluxBox and boot from a disk. The **Generic XT clone**, **Generic 286 PC**, **Generic 386 PC** and
+**Generic 486 PC** need no IBM ROM to start. Some options still do: Cassette BASIC, a hard disk in a PC or XT, the EGA,
+and the VGA in anything but the 386 and 486, because the open-source VGA BIOS needs such a processor. The generic 286 can
+also run IBM's AT BIOSes.
 
 | Needed for | ROMs |
 | --- | --- |
@@ -47,7 +49,7 @@ BIOSes.
 | Compaq Deskpro 386 BIOS in the generic 386 | BIOS of 09/04/86, 01/28/88 or 05/10/88 (32 KB), or 04/14/89 (two chips, U11 and U13) |
 | Hard disks in the PC and XT | Fixed Disk Adapter BIOS 62X0822 |
 | EGA | Enhanced Graphics Adapter BIOS 6277356 |
-| VGA, except in the 386 | BIOS of the IBM PS/2 Display Adapter (8-bit ISA card) |
+| VGA, except in the 386 and 486 | BIOS of the IBM PS/2 Display Adapter (8-bit ISA card) |
 | Correct font on MDA and CGA | Character ROM 5788005 |
 
 GLaBIOS 0.8.0 is copyright 640KB and contributors, under the GNU GPL v3. Its licence, notices and source are in
@@ -66,24 +68,37 @@ a few changes for a board without PCI. The source, the changes and how to build 
 3. Save the machine with **Configuration > Save**. `fluxBox machine.fluxbox` opens and starts it directly.
 
 Every key the original keyboard has goes to the emulated machine. The host keeps F11 (full screen), F12 (pause),
-Ctrl+F11 (release the mouse) and Ctrl+F12 (send Ctrl+Alt+Del).
+Ctrl+F11 (release the mouse) and Ctrl+F12 (send Ctrl+Alt+Del). **Machine > Send F11** and **Send F12** are for programs
+on the 386 and 486.
 
 ### Mouse
 
-Set a serial port to **Microsoft serial mouse** under **Settings > Ports** and load a mouse driver in DOS. Click in the
-machine's picture to capture the mouse; Ctrl+F11 or the middle button releases it.
+Set a serial port to **Microsoft serial mouse** under **Settings > Ports**, or tick **PS/2 mouse** on the 386 or 486, and
+load a mouse driver in DOS. Click in the machine's picture to capture the mouse; Ctrl+F11 or the middle button releases
+it. DOS drivers reach a PS/2 mouse through the BIOS. SeaBIOS supports that, but Atlas 286 does not, and the Compaq board
+has no connector for one.
+
+### Sound Blaster
+
+Tick **Sound Blaster 1.0** under **Settings > Sound**. Any machine can have it. The ports and the interrupt are what the
+card's jumpers would set, and programs need to know them; many read `SET BLASTER=A220 I7 D1 T1`. DMA channel 1 is fixed.
+
+- Like the first cards, it plays 8-bit mono sound of up to 23 kHz, one block at a time. Programs that need a Sound Blaster
+  2.0, Pro or 16 do not work with it. Its signal processor (DSP) reports version 1.05.
+- IRQ 7 is free on every machine. IRQ 5 belongs to the hard disk adapter of the PC and XT, IRQ 3 to COM2, and IRQ 2 to the
+  EGA and VGA.
 
 ### Math coprocessor
 
 Tick **Coprocessor** on the first page of the settings to fit an 8087, an 80287 in the PC/AT and generic 286,
-or an 80387 in the generic 386. fluxBox sets the DIP switch or the CMOS memory to match. Only programs written for a
-coprocessor get faster.
+or an 80387 in the generic 386. In the generic 486 it is part of the processor, which is an 80486SX without it. fluxBox
+sets the DIP switch or the CMOS memory to match. Only programs written for a coprocessor get faster.
 
 It is calculated in software with the full 80-bit precision. The 8087 and 80287 behave like Intel's chips before the
 387: for example, they have no `FSIN`, and infinity has no sign until a program selects affine mode. Results are
 rounded correctly, so the last digit of a logarithm or tangent can differ from the real chip's.
 
-### PC/AT and the 286 and 386 clones
+### PC/AT and the 286, 386 and 486 clones
 
 - fluxBox writes the drives, memory and display you chose into the CMOS memory at every power-on, and sets the clock
   from the host, so IBM's setup disk is not needed. The CMOS memory is kept in a `.nvr` file next to a saved
@@ -92,17 +107,20 @@ rounded correctly, so the last digit of a logarithm or tangent can differ from t
 - 720K drives need the 06/10/85 BIOS or later and 1.44M drives the 11/15/85 one. Atlas 286 supports all types.
 - With Atlas 286, Del enters its setup and F10 the boot menu. With SeaBIOS, Esc opens the boot menu.
 
-### Generic 386
+### Generic 386 and 486
 
 - **SeaBIOS** needs 1 MB of memory or more and a VGA or EGA. **Atlas 286** also runs on the 386, with any display and up
   to 8 MB.
+- The **80486** has its own instructions, alignment checks and write protection, and `CPUID`. It is an 80486DX or SX at 25
+  and 33 MHz, a DX2 or SX2 at 50 and 66 MHz and a DX4 at 100 MHz. Its cache is not emulated: every instruction takes the
+  time that it would with everything in the cache, so programs that use a lot of memory run faster than on a real one.
 - **Compaq Deskpro 386** BIOSes are experimental and need ROM images. Choosing one also gives the board that machine's
   memory controller, with 1 to 8 MB of memory. The BIOS of 09/04/86 cannot start from 1.44M drives. Not emulated: the
   second timer that slows the processor down for old games, and the choice of which memory board answers where.
 - An empty floppy drive delays starting from the hard disk by about two seconds.
 - The board has no chipset registers, no cache and no PCI bus. A **custom BIOS** taken from a real 386 board usually
   stops early, because it was made for that board's chipset.
-- **Recompiler**, under **Settings > System**, translates 80386 code into code for the host's processor, so that
+- **Recompiler**, under **Settings > System**, translates 80386 and 80486 code into code for the host's processor, so that
   emulation takes less of the host's time. It is off by default and needs an x86-64 host. Instructions take the same
   number of clocks as without it, but interrupts may arrive a few microseconds later.
 
@@ -157,7 +175,8 @@ ctest --test-dir build -j 8
 ```
 
 The unit tests and the boot tests of Atlas 286 and SeaBIOS always run, as do the GLaBIOS floppy tests if NASM is
-installed. The `recompiler` tests run random programs on the 80386 interpreter and the recompiler and compare the results.
+installed. The `recompiler` tests run random programs on the 80386 and 80486 interpreter and the recompiler and compare the
+results. With the GNU tools, the `devices` tests start a disk that tries the PS/2 mouse, the keyboard and the Sound Blaster.
 CMake options enable the rest:
 
 - `-DFLUXBOX_ROM_DIR=<folder>` boots every BIOS revision through its self test into BASIC and exercises the floppy

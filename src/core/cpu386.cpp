@@ -72,9 +72,18 @@ void Cpu386::memoryWritten(const uint8_t *page, uint32_t offset)
         recompiler_->written(page, offset);
 }
 
+void Cpu386::become486(uint16_t signature)
+{
+    is486_ = true;
+    signature_ = signature;
+    waitStates_ = 0;
+    if (recompiler_)
+        recompiler_->flush();
+}
+
 void Cpu386::setWaitStates(int perMemoryCycle)
 {
-    waitStates_ = perMemoryCycle;
+    waitStates_ = is486_ ? 0 : perMemoryCycle;
     if (recompiler_)
         recompiler_->flush();
 }
@@ -88,8 +97,8 @@ void Cpu386::reset()
     s.seg[CS] = {0xF000, kRealAccess, false, 0xFFFF0000, 0xFFFF};
     s.eip = 0xFFF0;
     s.eflags = AlwaysSet;
-    s.regs[EDX] = 0x0308;  // component and revision: an 80386DX, stepping D1
-    s.cr0 = kCr0Fixed | (fpu_ ? uint32_t(ET) : 0);
+    s.regs[EDX] = signature_;
+    s.cr0 = is486_ ? CD | NW | ET : kCr0Fixed | (fpu_ ? uint32_t(ET) : 0);
     s.dr[6] = 0xFFFF0FF0;
     s.idt = {0, 0x03FF};
     s.gdt = {0, 0xFFFF};
@@ -130,6 +139,18 @@ void Cpu386::flushTlb()
         recompiler_->unmapped();
 }
 
+// INVLPG
+void Cpu386::flushPage(uint32_t linear)
+{
+    TlbEntry &e = tlb_[(linear >> 12) % kTlbSize];
+    if (e.page != (linear & kPageMask))
+        return;
+    e.page = kNoPage;
+    codePage_ = 1;
+    if (recompiler_)
+        recompiler_->unmapped(e);
+}
+
 void Cpu386::pageFault(uint32_t linear, bool present, bool write, bool user)
 {
     s.cr2 = linear;
@@ -160,9 +181,10 @@ void Cpu386::fillTlb(TlbEntry &e, uint32_t linear, bool write, bool user)
         const uint32_t pte = physicalRead32(table);
         if (!(pte & 1))
             pageFault(linear, false, write, user);
-        // The supervisor may write anywhere; the 386 has no way to stop it.
+        // The supervisor may write anywhere, unless an 80486 is told to stop it.
         const uint32_t both = pde & pte;
-        if (user && (!(both & 4) || (write && !(both & 2))))
+        const bool protect = is486_ && (s.cr0 & WP);
+        if ((user && !(both & 4)) || ((user || protect) && write && !(both & 2)))
             pageFault(linear, true, write, user);
         if (!(pde & 0x20))
             physicalWrite8(directory, uint8_t(pde | 0x20));
@@ -171,8 +193,10 @@ void Cpu386::fillTlb(TlbEntry &e, uint32_t linear, bool write, bool user)
             physicalWrite8(table, uint8_t(used));
         physical = pte & kPageMask;
         // Pages stay read-only here until the dirty bit is set.
-        rights = uint8_t((both & 4 ? UserRead : 0) | (used & 0x40 ? SystemWrite | ((both & 6) == 6 ? UserWrite : 0) : 0));
+        rights = uint8_t((both & 4 ? UserRead : 0)
+                         | (used & 0x40 ? (protect && !(both & 2) ? 0 : SystemWrite) | ((both & 6) == 6 ? UserWrite : 0) : 0));
         clocks_ += 5;
+        extraClocks_ += 13;
     }
     e = {page, physical, bus_.directPage(physical, false), bus_.directPage(physical, true), nullptr, rights};
     if (recompiler_)
@@ -190,6 +214,8 @@ inline Cpu386::TlbEntry &Cpu386::translate(uint32_t linear, bool write, bool use
 
 template <typename T> T Cpu386::readLinear(uint32_t a, bool user)
 {
+    if constexpr (sizeof(T) > 1)
+        checkAlignment(a, sizeof(T), false, user);
     const uint32_t at = a & 0xFFF;
     if (at <= 0x1000 - sizeof(T)) {
         const TlbEntry &e = translate(a, false, user);
@@ -209,6 +235,8 @@ template <typename T> T Cpu386::readLinear(uint32_t a, bool user)
 
 template <typename T> void Cpu386::writeLinear(uint32_t a, T v, bool user)
 {
+    if constexpr (sizeof(T) > 1)
+        checkAlignment(a, sizeof(T), true, user);
     const uint32_t at = a & 0xFFF;
     if (at <= 0x1000 - sizeof(T)) {
         const TlbEntry &e = translate(a, true, user);
@@ -404,6 +432,7 @@ void Cpu386::decode32()
         if (indexed != 4) {
             off = s.regs[indexed] << scale;
             ++clocks_;
+            ++extraClocks_;
         }
         if (base == 5 && mod_ == 0) {
             off += fetch<uint32_t>();
@@ -453,6 +482,8 @@ void Cpu386::checkLock(uint8_t op)
         allowed = true;
     if (second == 0xBA)
         allowed = group > 4;
+    if (is486_ && (second == 0xB0 || second == 0xB1 || second == 0xC0 || second == 0xC1))
+        allowed = true;
     if (!allowed || modRm >= 0xC0)
         fault(6);
     s.eip = ip;
@@ -617,7 +648,7 @@ template <typename T> void Cpu386::multiplyFlags(T a, T b, bool isSigned, bool l
     alu<T>(negative ? 5 : 0, T(before), a);
     setFlag(CF, large);
     setFlag(OF, large);
-    clocks_ += 6 + steps;
+    clocks_ += multiplyClocks(false) + steps;
 }
 
 template <typename T> void Cpu386::multiply(T v, bool isSigned)
@@ -741,6 +772,8 @@ void Cpu386::popFlags(uint32_t v, bool wide, bool fromIret)
     }
     if (wide && fromIret)
         writable |= RF;
+    if (wide)
+        writable |= highFlags();
     s.eflags = (s.eflags & ~writable) | (v & writable) | AlwaysSet;
 }
 
@@ -897,6 +930,7 @@ void Cpu386::loadTaskRegister(uint16_t selector)
 template <typename W> void Cpu386::jump(uint32_t ip)
 {
     ip = W(ip);
+    taken_ = true;
     clocks_ += 2 * waitStates_;  // refilling the empty queue at the target
     if (ip > s.seg[CS].limit)
         gp();
@@ -1114,7 +1148,7 @@ template <typename W> void Cpu386::interruptReturn()
         const uint16_t selectors[6] = {uint16_t(peekStack<W>(20)), selector, uint16_t(peekStack<W>(16)),
                                        uint16_t(peekStack<W>(24)), uint16_t(peekStack<W>(28)),
                                        uint16_t(peekStack<W>(32))};
-        s.eflags = (flags & 0x37FD5) | AlwaysSet;
+        s.eflags = (flags & (0x37FD5 | highFlags())) | AlwaysSet;
         enterVirtual86(selectors);
         s.regs[ESP] = newSp;
         s.eip = off & 0xFFFF;
@@ -1229,7 +1263,7 @@ void Cpu386::switchTask(uint16_t selector, SwitchKind kind, uint16_t ext)
         flushTlb();
     }
     s.eip = eip;
-    s.eflags = (flags & 0x37FD5) | AlwaysSet;
+    s.eflags = (flags & (0x37FD5 | highFlags())) | AlwaysSet;
     if (kind == SwitchKind::Call)
         s.eflags |= NT;
     std::copy_n(regs, 8, s.regs);
@@ -1451,17 +1485,127 @@ void Cpu386::deliver(Fault f)
 // Execution
 // ---------------------------------------------------------------------------
 
-int Cpu386::duration(int clocks, int busCycles, int length, int waitStates)
+int Cpu386::duration(int clocks, int busCycles, int length) const
 {
-    const int waits = busCycles * waitStates;
+    if (is486_)
+        return std::max(clocks, 1);
+    const int waits = busCycles * waitStates_;
     // The bus also has to bring in the code, four bytes at a time.
-    const int bus = (busCycles + (length + 3) / 4) * (2 + waitStates);
+    const int bus = (busCycles + (length + 3) / 4) * (2 + waitStates_);
     return std::max({clocks + waits, bus, 1});
+}
+
+int Cpu386::clocks486(unsigned op, int reg, bool memory, bool taken)
+{
+    if (op < 0x40 && (op & 7) < 6) {  // arithmetic
+        if (!memory || (op & 7) > 3)
+            return 1;
+        return (op & 7) > 1 || op >> 3 == 7 ? 2 : 3;
+    }
+    if (op >= 0x40 && op < 0x60)  // INC, DEC, PUSH, POP
+        return 1;
+    if ((op >= 0x70 && op < 0x80) || (op >= 0x180 && op < 0x190))
+        return taken ? 3 : 1;
+    if (op >= 0x91 && op < 0x98)
+        return 3;
+    if (op >= 0xB0 && op < 0xC0)
+        return 1;
+    if (op >= 0x190 && op < 0x1A0)  // SETcc
+        return memory ? 4 : 3;
+    if (op >= 0x1C8 && op < 0x1D0)  // BSWAP
+        return 1;
+    switch (op) {
+    case 0x06: case 0x0E: case 0x16: case 0x1E: case 0x1A0: case 0x1A8: return 3;
+    case 0x27: case 0x2F: return 2;
+    case 0x37: case 0x3F: return 3;
+    case 0x60: return 11;
+    case 0x61: return 9;
+    case 0x62: return 7;
+    case 0x63: return 9;
+    case 0x68: case 0x6A: return 1;
+    case 0x80: case 0x81: case 0x82: case 0x83: return !memory ? 1 : reg == 7 ? 2 : 3;
+    case 0x84: case 0x85: return memory ? 2 : 1;
+    case 0x86: case 0x87: return memory ? 5 : 3;
+    case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8D: case 0x90: return 1;
+    case 0x8C: return 3;
+    case 0x8F: return memory ? 6 : 4;
+    case 0x98: case 0x99: return 3;
+    case 0x9C: return 4;
+    case 0x9D: return 9;
+    case 0x9E: return 2;
+    case 0x9F: return 3;
+    case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA8: case 0xA9: return 1;
+    case 0xC0: case 0xC1: return (reg == 2 || reg == 3 ? 9 : 2) + (!memory ? 0 : reg == 2 || reg == 3 ? 1 : 2);
+    case 0xD0: case 0xD1: return memory ? 4 : 3;
+    case 0xD2: case 0xD3: return (reg == 2 || reg == 3 ? 9 : 3) + memory;
+    case 0xC2: case 0xC3: case 0xC9: return 5;
+    case 0xC6: case 0xC7: return 1;
+    case 0xD4: return 15;
+    case 0xD5: return 14;
+    case 0xD7: return 4;
+    case 0xE0: case 0xE1: return taken ? 9 : 6;
+    case 0xE2: return taken ? 7 : 6;
+    case 0xE3: return taken ? 8 : 5;
+    case 0xE4: case 0xE5: case 0xEC: case 0xED: return 14;
+    case 0xE6: case 0xE7: case 0xEE: case 0xEF: return 16;
+    case 0xE8: case 0xE9: case 0xEB: return 3;
+    case 0xF4: return 4;
+    case 0xF5: case 0xF8: case 0xF9: case 0xFC: case 0xFD: return 2;
+    case 0xFA: case 0xFB: return 5;
+    case 0xF6: case 0xF7: {
+        static constexpr uint8_t divisions[2][2] = {{16, 19}, {40, 43}};
+        if (reg < 2) return memory ? 2 : 1;
+        if (reg < 4) return memory ? 3 : 1;
+        if (reg < 6) return kCounted;
+        return divisions[op & 1][reg & 1] + (memory && reg == 7);
+    }
+    case 0xFE: return memory ? 3 : 1;
+    case 0xFF: return reg < 2 ? (memory ? 3 : 1) : reg == 2 || reg == 4 ? 5 : reg == 6 ? 4 : kEstimated;
+    case 0x69: case 0x6B: case 0x1AF:  // depend on the operands
+    case 0x6C: case 0x6D: case 0x6E: case 0x6F: case 0xA4: case 0xA5: case 0xA6: case 0xA7:  // strings
+    case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
+    case 0x9B: case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+        return kCounted;
+    case 0x101: return reg == 7 ? 12 : kEstimated;
+    case 0x106: return 7;
+    case 0x108: return 4;
+    case 0x109: return 5;
+    case 0x1A2: return 14;
+    case 0x1A3: return memory ? 8 : 3;
+    case 0x1AB: case 0x1B3: case 0x1BB: return memory ? 13 : 6;
+    case 0x1BA: return reg == 4 ? 3 : memory ? 8 : 6;
+    case 0x1A4: case 0x1AC: return memory ? 3 : 2;
+    case 0x1A5: case 0x1AD: return memory ? 4 : 3;
+    case 0x1B0: case 0x1B1: return memory ? 8 : 6;
+    case 0x1B6: case 0x1B7: case 0x1BE: case 0x1BF: return 3;
+    case 0x1C0: case 0x1C1: return memory ? 4 : 3;
+    default: return kEstimated;
+    }
+}
+
+// The last word on how long an instruction has taken, if this is an 80486.
+void Cpu386::settle486()
+{
+    const int clocks = clocks486(opcode_, reg_, mod_ != 3, taken_);
+    if (clocks >= 0)
+        clocks_ = clocks + extraClocks_;
+    else if (clocks == kEstimated)
+        estimate486();
+}
+
+const Cpu386::StringClocks &Cpu386::stringClocks(uint8_t op) const
+{
+    // INS, OUTS, MOVS, CMPS, STOS, LODS, SCAS
+    static constexpr StringClocks of386[] = {{15, 6, 5}, {14, 5, 5}, {7, 4, 5}, {10, 9, 5}, {4, 5, 5}, {5, 5, 5}, {7, 8, 5}};
+    static constexpr StringClocks of486[] = {{17, 8, 16}, {17, 5, 17}, {7, 3, 12}, {8, 7, 7}, {5, 4, 7}, {5, 4, 7}, {6, 5, 7}};
+    const int i = op < 0x70 ? op >> 1 & 1 : op < 0xA8 ? 2 + (op >> 1 & 1) : 3 + (op >> 1 & 3);
+    return (is486_ ? of486 : of386)[i];
 }
 
 void Cpu386::beginInstruction()
 {
-    clocks_ = busCycles_ = length_ = 0;
+    clocks_ = extraClocks_ = busCycles_ = length_ = 0;
+    taken_ = false;
     std::copy_n(s.regs, 8, savedRegs_);
     savedFlags_ = s.eflags;
     savedAll_ = false;
@@ -1484,6 +1628,7 @@ int Cpu386::step()
             s.eip = startIp_;
             deliver(f);
         }
+        estimate486();
         return finishTiming();
     }
     if (halted_)
@@ -1521,7 +1666,9 @@ int Cpu386::runInstruction()
             }
             if (!prefix)
                 break;
+            ++extraClocks_;
         }
+        opcode_ = op;
         if (lock_)
             checkLock(op);
         if (continuing)
@@ -1530,6 +1677,8 @@ int Cpu386::runInstruction()
             execute<uint32_t>(op);
         else
             execute<uint16_t>(op);
+        if (is486_)
+            settle486();
         if (inRep_)
             repEnd_ = std::exchange(s.eip, startIp_);
         else if (op != 0xCF)
@@ -1544,6 +1693,7 @@ int Cpu386::runInstruction()
         rollBack();
         s.eip = startIp_;
         deliver(f);
+        estimate486();
         return finishTiming();
     }
 
@@ -1587,6 +1737,7 @@ int Cpu386::repeatString(int budget)
         rollBack();
         s.eip = startIp_;
         deliver(f);
+        estimate486();
         used += finishTiming() + bus_.takeWaitClocks();
     }
     return used;
@@ -1599,7 +1750,7 @@ int Cpu386::repeatBlock(int budget)
     if ((!moves && (stringOp_ & 0xFE) != 0xAA) || flag(DF))
         return 0;
     const uint32_t size = stringOp_ & 1 ? operand32_ ? 4 : 2 : 1;
-    const int cost = duration(moves ? 4 : 5, moves ? 2 : 1, 0, waitStates_);
+    const int cost = duration(stringClocks(stringOp_).each, moves ? 2 : 1, 0);
     uint32_t count = std::min(index(ECX), uint32_t((budget + cost - 1) / cost));
     // Shortens the block to what one page holds and finds that page.
     auto page = [&](int seg, uint32_t off, bool write) -> uint8_t * {
@@ -1644,8 +1795,10 @@ int Cpu386::repeatBlock(int budget)
 
 bool Cpu386::coprocessorBusy()
 {
+    if (fpu_ && handlesFpuErrors() && fpu_->interrupt())
+        fault(16);
     const int busy = fpu_ ? fpu_->busyClocks() : 0;
-    waiting_ = busy || heldBusy_;
+    waiting_ = busy || (heldBusy_ && !handlesFpuErrors());
     if (waiting_)
         clocks_ += busy ? std::min(busy, 16) : 16;
     return waiting_;
@@ -1657,13 +1810,13 @@ void Cpu386::escape(uint8_t op)
     decodeModRm();
     if (s.cr0 & (EM | TS))
         fault(7);
-    clocks_ += 3;
+    clocks_ += is486_ ? 1 : 3;
     const bool memory = mod_ != 3;
     if (!fpu_) {
         // Nothing asks for the operand.
         if (memory)
             linear(eaSeg_, eaOff_, 2, false);
-        if (op == 0xDF && mod_ == 3 && reg_ == 4)
+        if (op == 0xDF && mod_ == 3 && reg_ == 4 && !is486_)
             setReg<uint16_t>(EAX, 0xFFFF);  // FNSTSW AX reads a floating bus
         return;
     }
@@ -1679,6 +1832,9 @@ void Cpu386::escape(uint8_t op)
         // Page faults must come before the instruction has any effect.
         translate(base, operand.write, userLevel());
         translate(base + uint32_t(operand.size) - 1, operand.write, userLevel());
+        // Numbers have to be aligned to at most eight bytes, saved states to their words.
+        checkAlignment(base, operand.size > 10 ? operand32_ ? 4 : 2 : std::min(std::bit_floor(unsigned(operand.size)), 8u),
+                       operand.write, userLevel());
     }
     for (int i = 0; !operand.write && i < operand.size; i += 2)
         store<uint16_t>(&data[size_t(i)], readLinear<uint16_t>(base + uint32_t(i), userLevel()));
@@ -1744,7 +1900,7 @@ template <typename T> void Cpu386::group3()
     case 2: clocks_ += mem ? 6 : 2; setRm<T>(T(~getRm<T>())); break;           // NOT
     case 3: clocks_ += mem ? 6 : 2; setRm<T>(alu<T>(5, T(0), getRm<T>())); break;  // NEG
     case 4: case 5:  // MUL, IMUL
-        clocks_ += mem ? 3 : 0;
+        clocks_ += multiplyClocks(mem) - multiplyClocks(false);
         multiply<T>(getRm<T>(), reg_ == 5);
         break;
     case 6: case 7:  // DIV, IDIV
@@ -1800,20 +1956,23 @@ template <typename T, typename W> void Cpu386::stringOp(uint8_t op)
 {
     const uint32_t delta = flag(DF) ? 0 - uint32_t(sizeof(T)) : uint32_t(sizeof(T));
     const bool repeating = rep_ != RepNone;
+    const StringClocks &time = stringClocks(op);
     stringOp_ = op;
     if (repeating) {
-        if (length_)
+        if (index(ECX) == 0) {
             clocks_ += 5;
-        if (index(ECX) == 0)
             return;
+        }
+        if (length_)
+            clocks_ += time.start;
     }
+    clocks_ += repeating ? time.each : time.once;
     const uint32_t si = index(ESI), di = index(EDI);
     auto moveSource = [&] { setIndex(ESI, si + delta); };
     auto moveTarget = [&] { setIndex(EDI, di + delta); };
     bool compares = false;
     switch (op & 0xFE) {
     case 0x6C: {  // INS
-        clocks_ += repeating ? 6 : 15;
         const uint16_t port = uint16_t(s.regs[EDX]);
         checkPort(port, sizeof(T));
         translate(linear(ES, di, sizeof(T), true), true, userLevel());
@@ -1822,7 +1981,6 @@ template <typename T, typename W> void Cpu386::stringOp(uint8_t op)
         break;
     }
     case 0x6E: {  // OUTS
-        clocks_ += repeating ? 5 : 14;
         const uint16_t port = uint16_t(s.regs[EDX]);
         checkPort(port, sizeof(T));
         out<T>(port, read<T>(dataSeg(), si));
@@ -1830,13 +1988,11 @@ template <typename T, typename W> void Cpu386::stringOp(uint8_t op)
         break;
     }
     case 0xA4:  // MOVS
-        clocks_ += repeating ? 4 : 7;
         write<T>(ES, di, read<T>(dataSeg(), si));
         moveSource();
         moveTarget();
         break;
     case 0xA6: {  // CMPS
-        clocks_ += repeating ? 9 : 10;
         const T a = read<T>(dataSeg(), si);
         alu<T>(7, a, read<T>(ES, di));
         moveSource();
@@ -1845,17 +2001,14 @@ template <typename T, typename W> void Cpu386::stringOp(uint8_t op)
         break;
     }
     case 0xAA:  // STOS
-        clocks_ += repeating ? 5 : 4;
         write<T>(ES, di, reg<T>(EAX));
         moveTarget();
         break;
     case 0xAC:  // LODS
-        clocks_ += 5;
         setReg<T>(EAX, read<T>(dataSeg(), si));
         moveSource();
         break;
     case 0xAE:  // SCAS
-        clocks_ += repeating ? 8 : 7;
         alu<T>(7, reg<T>(EAX), read<T>(ES, di));
         moveTarget();
         compares = true;
@@ -1976,6 +2129,13 @@ template <typename W> void Cpu386::systemGroup()
         setCr0((s.cr0 & ~uint32_t(MP | EM | TS)) | (v & 0xF));
         break;
     }
+    case 7:  // INVLPG
+        if (!is486_)
+            fault(6);
+        needMemory();
+        needCpl0();
+        flushPage(s.seg[eaSeg_].base + eaOff_);
+        break;
     default: fault(6);
     }
 }
@@ -1984,9 +2144,11 @@ void Cpu386::setCr0(uint32_t v)
 {
     if ((v & PG) && !(v & PE))
         gp();
+    if (is486_ && (v & (CD | NW)) == NW)
+        gp();
     const uint32_t changed = s.cr0 ^ v;
-    s.cr0 = v | kCr0Fixed;
-    if (changed & (PG | PE))
+    s.cr0 = is486_ ? (v & (PE | MP | EM | TS | NE | WP | AM | NW | CD | PG)) | ET : v | kCr0Fixed;
+    if (changed & (PG | PE | (is486_ ? uint32_t(WP) : 0)))
         flushTlb();
 }
 
@@ -2008,14 +2170,14 @@ void Cpu386::moveSpecial(uint8_t op)
         } else if (reg_ == 2) {
             s.cr2 = r;
         } else {
-            s.cr3 = r & kPageMask;
+            s.cr3 = r & (kPageMask | (is486_ ? 0x18 : 0));  // with the 80486's cache control
             flushTlb();
         }
         return;
     }
     const bool debug = !(op & 4);
     uint32_t &target = debug ? s.dr[reg_ == 4 || reg_ == 5 ? reg_ + 2 : reg_] : s.tr[reg_];
-    if (!debug && reg_ < 6)
+    if (!debug && reg_ < (is486_ ? 3 : 6))
         fault(6);
     if (toSpecial)
         target = r;
@@ -2023,9 +2185,71 @@ void Cpu386::moveSpecial(uint8_t op)
         r = target;
 }
 
+// CMPXCHG
+template <typename T> void Cpu386::compareExchange()
+{
+    decodeModRm();
+    const T v = getRm<T>();
+    alu<T>(7, reg<T>(EAX), v);
+    if (flag(ZF)) {
+        setRm<T>(reg<T>(reg_));
+    } else {
+        setRm<T>(v);  // always writes
+        setReg<T>(EAX, v);
+    }
+}
+
+// XADD
+template <typename T> void Cpu386::exchangeAdd()
+{
+    decodeModRm();
+    const T v = getRm<T>();
+    const T sum = alu<T>(0, v, reg<T>(reg_));
+    setReg<T>(reg_, v);
+    setRm<T>(sum);
+}
+
+// CPUID, which the later 80486s have.
+void Cpu386::identify()
+{
+    const uint32_t leaf = s.regs[EAX];
+    for (int r : {EAX, ECX, EDX, EBX})
+        s.regs[r] = 0;
+    if (leaf == 0) {
+        s.regs[EAX] = 1;
+        s.regs[EBX] = 0x756E6547;  // "GenuineIntel"
+        s.regs[EDX] = 0x49656E69;
+        s.regs[ECX] = 0x6C65746E;
+    } else if (leaf == 1) {
+        s.regs[EAX] = signature_;
+        s.regs[EDX] = fpu_ ? 1 : 0;
+    }
+}
+
+// The instructions that came with the 80486.
+template <typename W> void Cpu386::execute486(uint8_t op)
+{
+    switch (op) {
+    case 0x08: case 0x09: needCpl0(); break;  // INVD, WBINVD
+    case 0xA2: identify(); break;
+    case 0xB0: compareExchange<uint8_t>(); break;
+    case 0xB1: compareExchange<W>(); break;
+    case 0xC0: exchangeAdd<uint8_t>(); break;
+    case 0xC1: exchangeAdd<W>(); break;
+    case 0xC8: case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE: case 0xCF: {  // BSWAP
+        const uint32_t v = s.regs[op & 7];
+        // Undefined with 16 bits; many processors clear them.
+        setReg<W>(op & 7, sizeof(W) == 2 ? W(0) : W(v << 24 | (v & 0xFF00) << 8 | (v >> 8 & 0xFF00) | v >> 24));
+        break;
+    }
+    default: fault(6);
+    }
+}
+
 template <typename W> void Cpu386::execute0F()
 {
     const uint8_t op = fetch8();
+    opcode_ = 0x100u | op;
     switch (op) {
     case 0x00: {
         decodeModRm();
@@ -2107,7 +2331,7 @@ template <typename W> void Cpu386::execute0F()
     }
     case 0xAF:
         decodeModRm();
-        clocks_ += mod_ == 3 ? 0 : 3;
+        clocks_ += multiplyClocks(mod_ != 3) - multiplyClocks(false);
         setReg<W>(reg_, multiplyInto<W>(reg<W>(reg_), getRm<W>()));
         break;
     case 0xB2: case 0xB4: case 0xB5: {  // LSS, LFS, LGS
@@ -2150,7 +2374,10 @@ template <typename W> void Cpu386::execute0F()
         }
         break;
     }
-    default: fault(6);
+    default:
+        if (!is486_)
+            fault(6);
+        execute486<W>(op);
     }
 }
 
@@ -2263,7 +2490,7 @@ template <typename W> void Cpu386::execute(uint8_t op)
     case 0x6A: clocks_ += 2; push<W>(W(signExtend(fetch8()))); break;
     case 0x69: case 0x6B: {  // IMUL reg, rm, immediate
         decodeModRm();
-        clocks_ += mod_ == 3 ? 0 : 3;
+        clocks_ += multiplyClocks(mod_ != 3) - multiplyClocks(false);
         const W b = op == 0x69 ? fetch<W>() : W(signExtend(fetch8()));
         setReg<W>(reg_, multiplyInto<W>(getRm<W>(), b));
         break;
@@ -2361,7 +2588,7 @@ template <typename W> void Cpu386::execute(uint8_t op)
     case 0x9B:  // WAIT
         if ((s.cr0 & (MP | TS)) == (MP | TS))
             fault(7);
-        clocks_ += 6;
+        clocks_ += is486_ ? 1 : 6;
         coprocessorBusy();
         break;
     case 0x9C: needVirtualIopl(); clocks_ += 4; push<W>(W(s.eflags & ~uint32_t(VM | RF))); break;

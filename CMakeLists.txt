@@ -35,18 +35,22 @@ add_library(fluxbox-core STATIC
     src/core/kbc8042.cpp
     src/core/keyboard.cpp
     src/core/machine.cpp
+    src/core/opl2.cpp
     src/core/pic8259.cpp
     src/core/pit8253.cpp
+    src/core/ps2_mouse.cpp
     src/core/recompiler386.cpp
     src/core/roms.cpp
+    src/core/saa1099.cpp
     src/core/serial_devices.cpp
+    src/core/sound_blaster.cpp
     src/core/uart8250.cpp
     src/core/vga.cpp
     src/core/video.cpp
 )
 target_include_directories(fluxbox-core PUBLIC src)
 if(NOT MSVC)
-    # Without any optimization the 286 and 386 run slower than the real ones.
+    # Without any optimization the 286, 386 and 486 run slower than the real ones.
     target_compile_options(fluxbox-core PRIVATE $<$<CONFIG:Debug>:-Og>)
 endif()
 
@@ -72,7 +76,7 @@ if(Qt6Multimedia_FOUND)
     target_link_libraries(fluxbox-ui PRIVATE Qt6::Multimedia)
     target_compile_definitions(fluxbox-ui PRIVATE FLUXBOX_AUDIO)
 else()
-    message(STATUS "Qt Multimedia not found: building without PC speaker sound")
+    message(STATUS "Qt Multimedia not found: building without sound")
 endif()
 
 qt_add_executable(fluxBox WIN32 src/main.cpp resources/fluxbox.qrc)
@@ -85,7 +89,7 @@ endif()
 set_target_properties(fluxBox PROPERTIES AUTORCC ON)
 
 # Three open-source BIOSes ship next to the program: GLaBIOS (GPLv3) for the PC and
-# XT, Atlas 286 (MIT) for the 286 machines and SeaBIOS (LGPLv3) for the 386. The first
+# XT, Atlas 286 (MIT) for the 286 machines and SeaBIOS (LGPLv3) for the 386 and 486. The first
 # and the last have to travel with their licence texts and their source.
 set(glabios ${CMAKE_SOURCE_DIR}/third_party/glabios)
 set(atlas286 ${CMAKE_SOURCE_DIR}/third_party/atlas286)

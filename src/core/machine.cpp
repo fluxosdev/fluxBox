@@ -27,13 +27,22 @@ constexpr size_t kDriveEntry = 16;
 constexpr size_t kAtDriveTable = 0xE401;  // drive types in an AT BIOS, from type 1
 // How far the recompiler may get ahead of the devices, in bus clocks: about 3 microseconds.
 constexpr int kBatchClocks = 16;
+
+// What an 80486 says about itself: a DX up to 33 MHz, a DX2 to 66 MHz or a DX4; without a
+// coprocessor an SX or SX2.
+uint16_t signature486(int mhz, bool fpu)
+{
+    if (!fpu)
+        return mhz < 50 ? 0x0423 : 0x045B;
+    return mhz < 50 ? 0x0414 : mhz < 100 ? 0x0435 : 0x0480;
+}
 } // namespace
 
 Machine::Machine(const MachineConfig &config, SystemRoms roms)
     : config_(config),
       roms_(std::move(roms)),
       at_(config.isAt()),
-      i386_(config.is386()),
+      cpu32_(config.is32Bit()),
       ram_(size_t(config.ramKb) * 1024, 0),
       baseBytes_(std::min(ram_.size(), size_t(640) * 1024)),
       compaq_(config.hasCompaqBoard()),
@@ -58,9 +67,11 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
     dma_.connect([this](uint32_t a) { return busRead(a); },
                  [this](uint32_t a, uint8_t v) { busWrite(a, v); });
 
+    if (config_.is486())
+        cpu386_.become486(signature486(config_.clockMhz(), config_.fpu));
     if (config_.fpu) {
         // The AT runs its 80287 at two thirds of the processor's clock.
-        fpu_ = i386_ ? std::make_unique<Fpu>(Fpu::Model::I80387)
+        fpu_ = cpu32_ ? std::make_unique<Fpu>(config_.is486() ? Fpu::Model::I80486 : Fpu::Model::I80387)
                : at_ ? std::make_unique<Fpu>(Fpu::Model::I80287, 3, 2) : std::make_unique<Fpu>(Fpu::Model::I8087);
         cpu_.attach(fpu_.get());
         cpu286_.attach(fpu_.get());
@@ -73,10 +84,10 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
         // Boards for the faster 386s came with a cache.
         cpu386_.setWaitStates(config_.clockMhz() > 20 ? 0 : 1);
         batch_ = int(int64_t(kBatchClocks) * cpuHz_ / kClockHz);
-        if (i386_ && config_.recompiler) {
+        if (cpu32_ && config_.recompiler) {
             recompiling_ = cpu386_.enableRecompiler();
             if (!recompiling_)
-                diskErrors_.push_back("The recompiler does not work on this computer. The 80386 is interpreted instead.");
+                diskErrors_.push_back("The recompiler does not work on this computer. The processor is interpreted instead.");
         }
         // 8-bit cycles take four extra clocks of an 8 MHz bus, 16-bit ones just one.
         ioWait_ = std::max(4, config_.clockMhz() / 2);
@@ -86,7 +97,8 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
         // Compaq's also has lines that are low for a Weitek coprocessor and for an 80387.
         kbc_.setInputPort(uint8_t((config_.video == VideoType::Mda ? 0xF0 : 0xB0)
                                   | (compaq_ ? 0x08 | (config_.fpu ? 0 : 0x04) : 0)));
-        kbc_.setEnhancedKeyboard(i386_);
+        kbc_.setEnhancedKeyboard(cpu32_);
+        kbc_.setMouse(config_.hasPs2Mouse());
         loadCmos();
     } else {
         setSwitches();
@@ -101,6 +113,8 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
             diskErrors_.push_back(std::string("Floppy ") + char('A' + i) + ": " + error);
     }
     attachSerialPorts();
+    if (config_.soundBlaster.fitted)
+        sound_ = std::make_unique<SoundBlaster>(dma_);
     if (at_)
         attachAtHardDisks();
     else if (config_.hasHardDisk())
@@ -178,7 +192,7 @@ void Machine::loadCmos()
     cmos_.setByte(0x10, uint8_t(driveCode(0) << 4 | driveCode(1)));
     const int display = config_.video == VideoType::Mda ? 0x30 : config_.video == VideoType::Cga ? 0x20 : 0;
     const int drives = config_.floppyDrives ? 0x01 | (config_.floppyDrives - 1) << 6 : 0;
-    cmos_.setByte(0x14, uint8_t(display | drives | (config_.fpu ? 0x02 : 0)));
+    cmos_.setByte(0x14, uint8_t(display | drives | (config_.fpu ? 0x02 : 0) | (config_.hasPs2Mouse() ? 0x04 : 0)));
 
     const int baseKb = int(baseBytes_ / 1024), extendedKb = config_.ramKb - int(extendedAt_ / 1024);
     cmos_.setByte(0x15, uint8_t(baseKb));
@@ -417,6 +431,8 @@ void Machine::reset()
     ata_.reset();
     for (Uart8250 &u : uart_)
         u.reset();
+    if (sound_)
+        sound_->reset();
     video_->reset();
     std::fill(ram_.begin(), ram_.end(), uint8_t(0));
     pages_ = {};
@@ -439,12 +455,39 @@ bool Machine::insertFloppy(int drive, const std::filesystem::path &path, bool wr
     return true;
 }
 
-void Machine::key(uint8_t scancode, bool pressed)
+void Machine::key(uint16_t scancode, bool pressed)
 {
     if (at_)
         kbc_.keyEvent(scancode, pressed);
     else
         keyboard_.keyEvent(scancode, pressed);
+}
+
+void Machine::moveMouse(int dx, int dy, int buttons)
+{
+    if (mouse_)
+        mouse_->move(dx, dy, buttons);
+    else
+        kbc_.moveMouse(dx, dy, buttons);
+}
+
+// The speaker and the Sound Blaster make samples at the same rate, but one of them may be
+// a sample ahead.
+std::vector<int16_t> Machine::takeAudio()
+{
+    if (!sound_)
+        return speaker_.take();
+    const auto append = [](std::vector<int16_t> &to, const std::vector<int16_t> &more) {
+        to.insert(to.end(), more.begin(), more.end());
+    };
+    append(beeps_, speaker_.take());
+    append(music_, sound_->take());
+    std::vector<int16_t> out(std::min(beeps_.size(), music_.size()));
+    for (size_t i = 0; i < out.size(); ++i)
+        out[i] = int16_t(std::clamp(beeps_[i] + music_[i], -32768, 32767));
+    beeps_.erase(beeps_.begin(), beeps_.begin() + std::ptrdiff_t(out.size()));
+    music_.erase(music_.begin(), music_.begin() + std::ptrdiff_t(out.size()));
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -465,7 +508,7 @@ void Machine::holdBusy(bool on)
 
 uint16_t Machine::codeSegment() const
 {
-    if (i386_)
+    if (cpu32_)
         return cpu386_.s.seg[Cpu386::CS].selector;
     return at_ ? cpu286_.s.seg[Cpu286::CS].selector : cpu_.sregs[Cpu8088::CS];
 }
@@ -478,7 +521,7 @@ void Machine::run(int64_t clocks)
         const bool idle = halted();
         int elapsed, ran;
         if (at_) {
-            ran = recompiling_ ? cpu386_.run(batch_) : i386_ ? cpu386_.step() : cpu286_.step();
+            ran = recompiling_ ? cpu386_.run(batch_) : cpu32_ ? cpu386_.step() : cpu286_.step();
             const int waits = std::exchange(waitStates_, 0), cpuClocks = ran + waits;
             if (fpu_)
                 updateFpu(recompiling_ ? waits : cpuClocks);  // the recompiler has ticked it already
@@ -496,7 +539,7 @@ void Machine::run(int64_t clocks)
             elapsed += dma_.takeStolenClocks();
             // Software leaves protected mode by resetting the processor, either
             // through the keyboard controller or by making it shut down.
-            if ((quiet_ == 0 && kbc_.takeCpuReset()) || (i386_ ? cpu386_.isShutdown() : cpu286_.isShutdown()))
+            if ((quiet_ == 0 && kbc_.takeCpuReset()) || (cpu32_ ? cpu386_.isShutdown() : cpu286_.isShutdown()))
                 resetProcessor();
             if (quiet_ == 0 && a20() != gateOpen_) {  // after a port access
                 gateOpen_ = !gateOpen_;
@@ -568,6 +611,8 @@ int Machine::quietClocks() const
     for (size_t i = 0; i < uart_.size(); ++i)
         if (config_.serial[i].type != SerialType::None)
             quiet = std::min(quiet, uart_[i].quietClocks());
+    if (sound_)
+        quiet = std::min(quiet, sound_->quietClocks());
     // Of the timer's outputs, the board watches the first for interrupts and the second
     // for memory refresh. The speaker can wait.
     if (timer0Out_ != pit_.out(0) || timer1Out_ != pit_.out(1))
@@ -646,17 +691,19 @@ void Machine::tickDevices(int clocks, int videoClocks)
     for (size_t i = 0; i < uart_.size(); ++i)
         if (config_.serial[i].type != SerialType::None)
             uart_[i].tick(clocks);
+    if (sound_)
+        sound_->tick(clocks);
     if (videoClocks)
         video_->tick(videoClocks);
     updateIrqs();
 }
 
 // Lets the coprocessor work and passes on its errors: as an NMI on the PC and XT,
-// as IRQ 13 on the AT.
+// as IRQ 13 on the AT. An 80486 can be told to keep them to itself.
 void Machine::updateFpu(int cpuClocks)
 {
     fpu_->tick(cpuClocks);
-    const bool interrupt = fpu_->interrupt();
+    const bool interrupt = fpu_->interrupt() && !cpu386_.handlesFpuErrors();
     if (interrupt && !fpuInterrupt_) {
         if (at_) {
             fpuLatch_ = true;
@@ -671,18 +718,22 @@ void Machine::updateFpu(int cpuClocks)
 
 void Machine::updateIrqs()
 {
-    pic_.setLine(3, uart_[1].irq());
+    const int sound = sound_ && sound_->irq() ? config_.soundBlaster.irq : 0;
+    pic_.setLine(3, uart_[1].irq() || sound == 3);
     pic_.setLine(4, uart_[0].irq());
     pic_.setLine(6, fdc_.irq());
+    pic_.setLine(7, sound == 7);
     if (!at_) {
         pic_.setLine(1, keyboard_.irq());
-        pic_.setLine(2, video_->irq());
-        pic_.setLine(5, hdc_.irq());
+        pic_.setLine(2, video_->irq() || sound == 2);
+        pic_.setLine(5, hdc_.irq() || sound == 5);
         return;
     }
     pic_.setLine(1, kbc_.irq());
+    pic_.setLine(5, sound == 5);
     pic2_.setLine(0, cmos_.irq());
-    pic2_.setLine(1, video_->irq());  // IRQ 9 stands in for the PC's IRQ 2
+    pic2_.setLine(1, video_->irq() || sound == 2);  // IRQ 9 stands in for the PC's IRQ 2
+    pic2_.setLine(4, kbc_.mouseIrq());
     pic2_.setLine(5, fpuLatch_);
     pic2_.setLine(6, ata_.irq());
     pic_.setLine(2, pic2_.pending());
@@ -764,7 +815,7 @@ uint8_t Machine::peek(uint32_t addr) const
             return readCompaqRegister(addr);
         // The ROM also shows at the top of the address space, where the processor
         // starts. For an 80286 that must work with the A20 line held low, too.
-        if (i386_)
+        if (cpu32_)
             return 0u - addr <= rom.size() ? rom[rom.size() - (0u - addr)] : 0xFF;
         return (addr & 0xEF0000) == 0xEF0000 ? rom[addr & 0xFFFF] : 0xFF;
     }
@@ -936,7 +987,7 @@ uint8_t Machine::readAtBoard(uint16_t port)
         return port & 4 ? kbc_.readStatus() : kbc_.readData();
     case 0x7: return port & 1 ? cmos_.read() : 0xFF;
     case 0x8: return pages_[port & 0x0F];
-    case 0x9: return i386_ && port == 0x92 ? port92_ : 0xFF;
+    case 0x9: return cpu32_ && port == 0x92 ? port92_ : 0xFF;
     case 0xA: case 0xB: return pic2_.read(port & 1);
     case 0xC: case 0xD: return dma2_.read(port >> 1 & 0x0F);
     default: return 0xFF;
@@ -978,7 +1029,7 @@ void Machine::writeAtBoard(uint16_t port, uint8_t v)
         }
         break;
     case 0x9:
-        if (i386_ && port == 0x92) {
+        if (cpu32_ && port == 0x92) {
             if ((v & 0x01) && !(port92_ & 0x01))
                 resetProcessor();
             port92_ = v;
@@ -1002,6 +1053,10 @@ uint8_t Machine::readCard(uint16_t port)
 {
     if (video_->decodes(port))
         return video_->ioRead(port);
+    if (ownsFm(port))
+        return sound_->readFm(port & 1);
+    if (ownsSound(port))
+        return sound_->read(port & 0x0F);
     for (size_t i = 0; i < uart_.size(); ++i)
         if (config_.serial[i].type != SerialType::None && (port & 0x3F8) == (i ? 0x2F8 : 0x3F8))
             return uart_[i].read(port & 7);
@@ -1030,6 +1085,14 @@ void Machine::writeCard(uint16_t port, uint8_t v)
 {
     if (video_->decodes(port)) {
         video_->ioWrite(port, v);
+        return;
+    }
+    if (ownsFm(port)) {
+        sound_->writeFm(port & 1, v);
+        return;
+    }
+    if (ownsSound(port)) {
+        sound_->write(port & 0x0F, v);
         return;
     }
     for (size_t i = 0; i < uart_.size(); ++i)

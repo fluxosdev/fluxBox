@@ -16,6 +16,7 @@
 #include "core/pit8253.h"
 #include "core/roms.h"
 #include "core/serial_devices.h"
+#include "core/sound_blaster.h"
 #include "core/vga.h"
 #include "ui/config_file.h"
 #include "ui/emulator_thread.h"
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <initializer_list>
@@ -253,6 +255,31 @@ void testQuietClocks(const QDir &dir)
         CHECK(kbc[0].readStatus() == kbc[1].readStatus() && kbc[0].readData() == kbc[1].readData());
     }
 
+    // The same with a mouse that reports, while keys are pressed and bytes left waiting.
+    fb::Kbc8042 both[2];
+    int fromMouse = 0, fromKeyboard = 0;
+    for (int step = 0; step < 400; ++step) {
+        for (fb::Kbc8042 &k : both) {
+            if (step == 0) k.setMouse(true), k.setEnhancedKeyboard(true), k.reset();
+            if (step == 1) k.writeCommand(0x60);
+            if (step == 2) k.writeData(0x47);
+            if (step == 3 || step == 20 || step == 200) k.writeCommand(0xD4);
+            if (step == 4 || step == 201) k.writeData(0xFF);
+            if (step == 21) k.writeData(0xF4);
+            if (step > 21 && step % 3 == 0) k.moveMouse(step, -step, step >> 4 & 7);
+            if (step % 7 == 0) k.keyEvent(0x148, step % 2);
+        }
+        tickBoth(both[0], both[1], step < 20 ? 400000 : 9000, 13);
+        CHECK(both[0].readStatus() == both[1].readStatus());
+        if (step % 5 == 0)
+            continue;
+        if (both[0].readStatus() & 1)
+            ++(both[0].readStatus() & 0x20 ? fromMouse : fromKeyboard);
+        const bool same = both[0].readData() == both[1].readData();
+        CHECK(same);
+    }
+    CHECK(fromMouse > 50 && fromKeyboard > 50);
+
     // The clock's periodic and update interrupts.
     fb::CmosRtc rtc[2];
     for (fb::CmosRtc &r : rtc) {
@@ -302,7 +329,7 @@ void testQuietClocks(const QDir &dir)
 
 // A machine brings its devices up to date when something happens in them. That is no
 // different from doing it after every instruction, which is what run(1) amounts to.
-void testScheduling()
+void testScheduling(bool is486)
 {
     fb::RomLibrary library;
     library.scan(FLUXBOX_SEABIOS_DIR);
@@ -311,7 +338,12 @@ void testScheduling()
     c.bios = fb::BiosVersion::SeaBios;
     c.ramKb = 1024;
     c.video = fb::VideoType::Vga;
-    c.serial[0].type = fb::SerialType::Mouse;
+    if (is486) {
+        c.machine = fb::MachineType::Generic486;
+        c.ps2Mouse = c.soundBlaster.fitted = true;
+    } else {
+        c.serial[0].type = fb::SerialType::Mouse;
+    }
     std::unique_ptr<fb::Machine> often, rarely;
     std::time_t started;
     do {  // both have to start in the same second of the host's clock
@@ -576,6 +608,516 @@ void testCoprocessorBus()
     run({0xDB, 0xE4, 0xD9, 0x06, 0x04, 0x00, 0x9B, 0xD9, 0x36, 0x00, 0x04}, 20);
     CHECK(bus.word(0x12706) == 0x102 && bus.word(0x12708) == 0);
     CHECK(bus.word(0x1270A) == 4 && bus.word(0x1270C) == 0x1230);
+}
+
+// What the 80486 has and the 80386 does not.
+void test486()
+{
+    using fb::Cpu386;
+    struct Rig {
+        explicit Rig(bool is486, bool withFpu = true)
+        {
+            if (is486)
+                cpu.become486(0x0435);
+            if (withFpu)
+                cpu.attach(&fpu);
+            cpu.reset();
+        }
+        // In real mode at address 100h. Exceptions end in a HLT at 1000h + vector.
+        void run(std::initializer_list<uint8_t> code)
+        {
+            for (int seg = Cpu386::ES; seg <= Cpu386::GS; ++seg)
+                cpu.loadRealSegment(seg, 0);
+            for (uint32_t v = 0; v < 32; ++v) {
+                bus.load(v * 4, {uint8_t(v), 0x10, 0, 0});
+                bus.ram[0x1000 + v] = 0xF4;
+            }
+            bus.load(0x100, code);
+            cpu.s.eip = 0x100;
+            cpu.s.regs[Cpu386::ESP] = 0x8000;
+            go();
+        }
+        void go()
+        {
+            for (int i = 0; i < 100 && !cpu.halted(); ++i)
+                fpu.tick(cpu.step());
+            CHECK(cpu.halted());
+        }
+        // The exception that ended the program, or -1.
+        int exception() const { return cpu.s.eip > 0x1000 && cpu.s.eip <= 0x1020 ? int(cpu.s.eip) - 0x1001 : -1; }
+        uint32_t &reg(int r) { return cpu.s.regs[r]; }
+
+        RamBus bus;
+        fb::Fpu fpu{fb::Fpu::Model::I80486};
+        Cpu386 cpu{bus};
+    };
+    {
+        Rig r(true), old(false);
+        CHECK(r.reg(Cpu386::EDX) == 0x0435 && r.cpu.s.cr0 == 0x60000010 && old.reg(Cpu386::EDX) == 0x0308);
+        // PUSHFD, change AC and ID, POPFD, PUSHFD, POP EBX: how programs tell the processors apart.
+        for (Rig *rig : {&r, &old})
+            rig->run({0x66, 0x9C, 0x66, 0x58, 0x66, 0x35, 0, 0, 0x24, 0, 0x66, 0x50, 0x66, 0x9D, 0x66, 0x9C, 0x66, 0x5B, 0xF4});
+        CHECK((r.reg(Cpu386::EBX) & 0x240000) == 0x240000 && !(old.reg(Cpu386::EBX) & 0x240000));
+    }
+    for (std::initializer_list<uint8_t> code : {std::initializer_list<uint8_t>{0x66, 0x0F, 0xC8, 0xF4}, {0x0F, 0xA2, 0xF4},
+                                                {0x0F, 0xB0, 0xC1, 0xF4}, {0x0F, 0xC1, 0xC1, 0xF4}, {0x0F, 0x09, 0xF4}}) {
+        Rig r(false);
+        r.run(code);
+        CHECK(r.exception() == 6);
+    }
+    {
+        Rig r(true);
+        r.run({0x66, 0xB8, 0x78, 0x56, 0x34, 0x12, 0x66, 0x0F, 0xC8, 0xF4});  // BSWAP EAX
+        CHECK(r.reg(Cpu386::EAX) == 0x78563412);
+    }
+    for (bool fpu : {true, false}) {
+        Rig r(true, fpu);
+        r.run({0x66, 0x31, 0xC0, 0x0F, 0xA2, 0xF4});
+        CHECK(r.reg(Cpu386::EAX) == 1 && r.reg(Cpu386::EBX) == 0x756E6547 && r.reg(Cpu386::EDX) == 0x49656E69
+              && r.reg(Cpu386::ECX) == 0x6C65746E);
+        Rig s(true, fpu);
+        s.run({0x66, 0xB8, 1, 0, 0, 0, 0x0F, 0xA2, 0xF4});
+        CHECK(s.reg(Cpu386::EAX) == 0x0435 && s.reg(Cpu386::EDX) == uint32_t(fpu));
+    }
+    {
+        // CMPXCHG [400],CX with AX equal and then not; XADD [402],CX.
+        Rig r(true);
+        r.bus.load(0x400, {0x34, 0x12, 0x05, 0x00});
+        r.run({0xB8, 0x34, 0x12, 0xB9, 0x22, 0x11, 0x0F, 0xB1, 0x0E, 0, 4, 0x9C, 0x5B,
+               0x0F, 0xB1, 0x0E, 0, 4, 0x9C, 0x5A, 0x0F, 0xC1, 0x0E, 2, 4, 0xF4});
+        CHECK(r.bus.word(0x400) == 0x1122 && (r.reg(Cpu386::EBX) & Cpu386::ZF));
+        CHECK((r.reg(Cpu386::EAX) & 0xFFFF) == 0x1122 && !(r.reg(Cpu386::EDX) & Cpu386::ZF));
+        CHECK(r.bus.word(0x402) == 0x1127 && (r.reg(Cpu386::ECX) & 0xFFFF) == 5);
+    }
+    {
+        // CR0 keeps the bits there are. Write-through may not be off with the cache on.
+        Rig r(true);
+        r.run({0x66, 0xB8, 0xEE, 0xFF, 0xFF, 0x5F, 0x0F, 0x22, 0xC0, 0x0F, 0x20, 0xC3, 0xF4});
+        CHECK(r.reg(Cpu386::EBX) == 0x4005003E);
+        Rig s(true);
+        s.run({0x66, 0xB8, 0, 0, 0, 0x20, 0x0F, 0x22, 0xC0, 0xF4});
+        CHECK(s.exception() == 13);
+    }
+    for (bool native : {true, false}) {
+        // 1 / 0 with that error unmasked, and then WAIT. With NE set it is exception 16.
+        Rig r(true);
+        r.bus.load(0x400, {0x7B, 0x03});
+        r.cpu.s.cr0 |= native ? uint32_t(Cpu386::NE) : 0;
+        r.run({0xD9, 0x2E, 0, 4, 0xD9, 0xE8, 0xD9, 0xEE, 0xDE, 0xF9, 0x9B, 0xF4});
+        CHECK(r.exception() == (native ? 16 : -1) && r.cpu.handlesFpuErrors() == native && r.fpu.interrupt());
+    }
+
+    // Protected mode with everything mapped where it is, except that page 5 is read-only.
+    auto protect = [](Rig &r, bool user, std::initializer_list<uint8_t> code) {
+        for (uint32_t v = 0; v < 32; ++v) {
+            r.bus.load(0x800 + v * 8, {uint8_t(v), 0x10, 0x08, 0, 0, 0x8E, 0, 0});
+            r.bus.ram[0x1000 + v] = 0xF4;
+        }
+        r.bus.load(0x708, {0xFF, 0xFF, 0, 0, 0, 0x9A, 0xCF, 0, 0xFF, 0xFF, 0, 0, 0, 0x92, 0xCF, 0});
+        r.bus.load(0x604, {0, 0x70, 0, 0, 0x10, 0});  // ESP0 and SS0
+        r.bus.load(0x2000, {0x07, 0x30, 0, 0});
+        for (uint32_t page = 0; page < 16; ++page)
+            r.bus.load(0x3000 + page * 4, {uint8_t(page == 5 ? 0x05 : 0x07), uint8_t(page << 4), 0, 0});
+        Cpu386::State &s = r.cpu.s;
+        s.gdt = {0x700, 0x17};
+        s.idt = {0x800, 0xFF};
+        s.task = {0x18, 0x8B, false, 0x600, 0x67};
+        s.cr3 = 0x2000;
+        s.cr0 |= Cpu386::PE | Cpu386::PG;
+        const uint16_t rpl = user ? 3 : 0;
+        for (int seg = Cpu386::ES; seg <= Cpu386::GS; ++seg)
+            s.seg[seg] = {uint16_t(0x10 | rpl), uint8_t(user ? 0xF3 : 0x93), true, 0, 0xFFFFFFFF};
+        s.seg[Cpu386::CS] = {uint16_t(0x08 | rpl), uint8_t(user ? 0xFB : 0x9B), true, 0, 0xFFFFFFFF};
+        s.cpl = uint8_t(rpl);
+        s.regs[Cpu386::ESP] = 0x8000;
+        s.eip = 0x4000;
+        r.bus.load(0x4000, code);
+        r.cpu.flushTlb();
+    };
+    for (bool wp : {false, true}) {
+        Rig r(true);
+        r.cpu.s.cr0 |= wp ? uint32_t(Cpu386::WP) : 0;
+        protect(r, false, {0xC6, 0x05, 0, 0x50, 0, 0, 0x77, 0xF4});  // MOV byte [5000],77
+        r.go();
+        CHECK(r.exception() == (wp ? 14 : -1) && r.bus.ram[0x5000] == (wp ? 0 : 0x77));
+        CHECK(!wp || (r.cpu.s.cr2 == 0x5000 && r.bus.word(r.reg(Cpu386::ESP)) == 3));
+    }
+    for (int bits = 0; bits < 4; ++bits) {
+        // User mode: MOV EAX,[6004], MOV EAX,[6001], and then CLI, which it may not.
+        Rig r(true);
+        protect(r, true, {0xA1, 4, 0x60, 0, 0, 0xA1, 1, 0x60, 0, 0, 0xFA});
+        r.cpu.s.cr0 |= bits & 1 ? uint32_t(Cpu386::AM) : 0;
+        r.cpu.s.eflags |= bits & 2 ? uint32_t(Cpu386::AC) : 0;
+        r.go();
+        CHECK(r.exception() == (bits == 3 ? 17 : 13) && r.bus.word(r.reg(Cpu386::ESP)) == 0);
+        CHECK(r.bus.word(r.reg(Cpu386::ESP) + 4) == (bits == 3 ? 0x4005 : 0x400A));
+    }
+    for (bool invalidate : {true, false}) {
+        // MOV AL,[6000]; page 6 becomes page 7; INVLPG [6123]; MOV AH,[6000].
+        Rig r(true);
+        protect(r, false, {0xA0, 0, 0x60, 0, 0, 0xC6, 0x05, 0x19, 0x30, 0, 0, 0x70,
+                           0x0F, 0x01, 0x3D, 0x23, 0x61, 0, 0, 0x8A, 0x25, 0, 0x60, 0, 0, 0xF4});
+        r.bus.ram[0x6000] = 0x66;
+        r.bus.ram[0x7000] = 0x77;
+        if (!invalidate)
+            r.bus.load(0x400C, {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90});
+        r.go();
+        CHECK((r.reg(Cpu386::EAX) & 0xFFFF) == (invalidate ? 0x7766u : 0x6666u));
+    }
+}
+
+// The later keyboard's extra keys, and the mouse on the controller's second port.
+void testPs2()
+{
+    fb::Kbc8042 kbc;
+    kbc.setEnhancedKeyboard(true);
+    kbc.setMouse(true);
+    kbc.reset();
+    bool fromMouse = false;
+    auto next = [&] {
+        for (int i = 0; i < 40000 && !(kbc.readStatus() & 1); ++i)
+            kbc.tick(50);
+        fromMouse = kbc.readStatus() & 0x20;
+        return kbc.readStatus() & 1 ? int(kbc.readData()) : -1;
+    };
+    auto sends = [&](std::initializer_list<int> bytes, bool mouse = false) {
+        for (int b : bytes)
+            if (const int got = next(); got != b || fromMouse != mouse) {
+                std::printf("got %02X from the %s\n", unsigned(got), fromMouse ? "mouse" : "keyboard");
+                return false;
+            }
+        return true;
+    };
+    auto key = [&](int code) {
+        kbc.keyEvent(uint16_t(code), true);
+        kbc.keyEvent(uint16_t(code), false);
+    };
+    auto toMouse = [&](int v) {
+        kbc.writeCommand(0xD4);
+        kbc.writeData(uint8_t(v));
+    };
+    kbc.writeCommand(0xAA);
+    CHECK(sends({0x55}));
+    kbc.writeCommand(0x20);
+    CHECK(sends({0x30}));  // both ports are off after the self-test
+    kbc.writeCommand(0xA9);
+    CHECK(sends({0x00}));
+    kbc.writeCommand(0x60);
+    kbc.writeData(0x47);  // both on, with interrupts and translation
+    CHECK(sends({0xAA}));  // the keyboard's own power-on test
+
+    key(0x148);
+    CHECK(sends({0xE0, 0x48, 0xE0, 0xC8}));
+    key(0x57);
+    CHECK(sends({0x57, 0xD7}));
+    key(0x145);
+    CHECK(sends({0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5}));
+    key(0x137);
+    CHECK(sends({0xE0, 0x2A, 0xE0, 0x37, 0xE0, 0xB7, 0xE0, 0xAA}));
+    key(0x146);
+    CHECK(sends({0xE0, 0x46, 0xE0, 0xC6}));
+    CHECK(next() == -1);
+    // What does not fit any more is lost as a whole.
+    for (int i = 0; i < 9; ++i)
+        kbc.keyEvent(0x14B, true);
+    CHECK(sends({0xE0, 0x4B, 0xE0, 0x4B, 0xE0, 0x4B, 0xE0, 0x4B, 0xE0, 0x4B, 0xE0, 0x4B, 0xE0, 0x4B, 0xE0, 0x4B, 0xFF}));
+    CHECK(next() == -1);
+    kbc.writeCommand(0x60);
+    kbc.writeData(0x07);  // untranslated
+    key(0x153);
+    CHECK(sends({0xE0, 0x71, 0xE0, 0xF0, 0x71}));
+    key(0x145);
+    CHECK(sends({0xE1, 0x14, 0x77, 0xE1, 0xF0, 0x14, 0xF0, 0x77}));
+    kbc.setEnhancedKeyboard(false);  // the AT's keyboard has only one of each
+    key(0x148);
+    key(0x57);
+    CHECK(sends({0x75, 0xF0, 0x75}) && next() == -1);
+
+    // The mouse. It is silent until it is told to report.
+    kbc.moveMouse(5, 5, 0);
+    CHECK(next() == -1);
+    toMouse(0xFF);
+    CHECK(sends({0xFA, 0xAA, 0x00}, true));
+    toMouse(0xF2);
+    CHECK(sends({0xFA, 0x00}, true));
+    toMouse(0xE8);
+    CHECK(sends({0xFA}, true));
+    toMouse(3);
+    CHECK(sends({0xFA}, true));
+    toMouse(0xF3);
+    CHECK(sends({0xFA}, true));
+    toMouse(99);  // not a rate
+    CHECK(sends({0xFE}, true));
+    toMouse(0xF4);
+    CHECK(sends({0xFA}, true));
+    toMouse(0xE9);
+    CHECK(sends({0xFA, 0x20, 0x03, 0x64}, true));
+    kbc.moveMouse(10, -5, 1);  // right and up
+    for (int i = 0; i < 1000 && !kbc.mouseIrq(); ++i)
+        kbc.tick(50);
+    CHECK(kbc.mouseIrq() && !kbc.irq());
+    CHECK(sends({0x09, 0x0A, 0x05}, true) && !kbc.mouseIrq());
+    kbc.moveMouse(-300, 1, 6);
+    CHECK(sends({0x3E, 0x01, 0xFF, 0x1E, 0xD3, 0x00}, true));
+    // A click that is over before the next report is due.
+    kbc.moveMouse(0, 0, 1);
+    kbc.moveMouse(0, 0, 0);
+    CHECK(sends({0x09, 0, 0, 0x08, 0, 0}, true));
+    CHECK(next() == -1);
+    // On request only.
+    toMouse(0xF0);
+    CHECK(sends({0xFA}, true));
+    kbc.moveMouse(1, 0, 0);
+    CHECK(next() == -1);
+    toMouse(0xEB);
+    CHECK(sends({0xFA, 0x08, 0x01, 0x00}, true));
+    // Held back while the port is off, and sent afterwards.
+    toMouse(0xEA);
+    CHECK(sends({0xFA}, true));
+    kbc.writeCommand(0xA7);
+    kbc.moveMouse(2, 0, 0);
+    CHECK(next() == -1);
+    kbc.writeCommand(0xA8);
+    CHECK(sends({0x08, 0x02, 0x00}, true));
+    // The keyboard still works next to it.
+    kbc.moveMouse(1, 1, 0);
+    key(0x1E);
+    int keys = 0, moves = 0;
+    while (next() != -1)
+        ++(fromMouse ? moves : keys);
+    CHECK(keys == 3 && moves == 3);
+    // Without a mouse there is no sign of the port.
+    fb::Kbc8042 plain;
+    plain.reset();
+    plain.writeCommand(0xA9);
+    for (int i = 0; i < 10000; ++i)
+        plain.tick(50);
+    CHECK(!(plain.readStatus() & 1));
+}
+
+struct SoundRig {
+    SoundRig()
+    {
+        dma.connect([this](uint32_t a) { return memory[a & 0xFFFF]; },
+                    [this](uint32_t a, uint8_t v) { memory[a & 0xFFFF] = v; });
+        dma.reset();
+        card.reset();
+    }
+    void send(std::initializer_list<int> bytes)
+    {
+        for (int b : bytes)
+            card.write(0xC, uint8_t(b));
+    }
+    void fm(int reg, int v)
+    {
+        card.write(8, uint8_t(reg));
+        card.write(9, uint8_t(v));
+    }
+    void cms(int chip, int reg, int v)
+    {
+        card.write(chip * 2 + 1, uint8_t(reg));
+        card.write(chip * 2, uint8_t(v));
+    }
+    int answer() { return card.read(0xE) & 0x80 ? card.read(0xA) : -1; }
+    // Data from address 1000h, for channel 1.
+    void prepare(const std::vector<uint8_t> &data, int mode = 0x49)
+    {
+        std::copy(data.begin(), data.end(), memory.begin() + 0x1000);
+        const int last = int(data.size()) - 1;
+        dma.write(0x0A, 5);
+        dma.write(0x0B, uint8_t(mode));
+        dma.write(0x0C, 0);
+        for (int v : {0x00, 0x10})
+            dma.write(2, uint8_t(v));
+        for (int v : {last & 0xFF, last >> 8})
+            dma.write(3, uint8_t(v));
+        dma.write(0x0A, 1);
+    }
+    int clocksToIrq(int most)
+    {
+        int n = 0;
+        for (; !card.irq() && n < most; ++n)
+            card.tick(1);
+        return n;
+    }
+    // How often the sound rises above and falls below its average in a second.
+    int pitch()
+    {
+        card.take();
+        for (int i = 0; i < 10; ++i)
+            card.tick(fb::Machine::kClockHz / 10);
+        int periods = 0;
+        bool high = false;
+        for (int16_t s : card.take()) {
+            periods += !high && s > 200;
+            high = s > 200 || (high && s > -200);
+        }
+        return periods;
+    }
+    std::vector<uint8_t> memory = std::vector<uint8_t>(0x10000);
+    fb::Dma8237 dma;
+    fb::SoundBlaster card{dma};
+};
+
+void testSoundBlaster()
+{
+    auto close = [](int got, double want) { return std::abs(got - want) <= std::max(2.0, want / 100); };
+    {
+        SoundRig r;
+        CHECK(r.answer() == -1);
+        r.card.write(6, 1);
+        r.card.tick(100);
+        r.card.write(6, 0);
+        CHECK(r.answer() == -1);  // not that fast
+        r.card.tick(600);
+        CHECK(r.answer() == 0xAA && r.answer() == -1);
+        r.send({0xE1});
+        CHECK(r.card.read(0xC) & 0x80);
+        r.card.tick(100);
+        CHECK(!(r.card.read(0xC) & 0x80));
+        CHECK(r.answer() == 1 && r.answer() == 5);
+        r.send({0xF2});
+        CHECK(r.card.irq());
+        r.card.read(0xE);
+        CHECK(!r.card.irq());
+        r.send({0x20});
+        CHECK(r.answer() == 0x80);
+
+        // Ten bytes at 10 kHz, and nothing until the DMA controller is ready.
+        r.send({0x40, 256 - 100, 0xD1, 0x14, 9, 0});
+        CHECK(r.clocksToIrq(20000) == 20000);
+        r.prepare(std::vector<uint8_t>(10, 0xFF));
+        CHECK(close(r.clocksToIrq(20000), 10 * 477.3));
+        CHECK(r.dma.read(8) & 0x02);
+        r.card.read(0xE);
+        // Paused in the middle.
+        r.prepare(std::vector<uint8_t>(10, 0xFF));
+        r.send({0x14, 9, 0});
+        r.card.tick(2000);
+        r.send({0xD0});
+        CHECK(r.clocksToIrq(20000) == 20000);
+        r.send({0xD4});
+        CHECK(close(r.clocksToIrq(20000), 11 * 477.3 - 2000));
+        r.card.read(0xE);
+        r.send({0x80, 99, 0});  // a pause of 100 samples
+        CHECK(close(r.clocksToIrq(100000), 101 * 477.3));
+        r.card.read(0xE);
+        // Recording gets silence.
+        r.prepare(std::vector<uint8_t>(4, 0x11), 0x45);
+        r.send({0x24, 3, 0});
+        CHECK(r.clocksToIrq(20000) < 20000 && r.memory[0x1000] == 0x80 && r.memory[0x1003] == 0x80);
+    }
+    {
+        // A square wave of 500 Hz, and the same with the speaker off.
+        SoundRig r;
+        std::vector<uint8_t> wave;
+        for (int i = 0; i < 12000; ++i)
+            wave.push_back(i / 10 % 2 ? 0xF0 : 0x10);
+        r.prepare(wave);
+        r.send({0x40, 256 - 100, 0x14, 0xDF, 0x2E});
+        CHECK(r.pitch() == 0);
+        r.prepare(wave);
+        r.card.read(0xE);
+        r.send({0xD1, 0x14, 0xDF, 0x2E});
+        CHECK(close(r.pitch(), 500));
+    }
+    // Packed samples sound like the ones they stand for.
+    struct { int command; std::vector<uint8_t> packed, samples; } const formats[] = {
+        {0x75, {0x80, 0x7F, 0x50, 0x0D}, {0x80, 0x87, 0x78, 0x8E, 0x92, 0x94, 0x89}},
+        {0x77, {0x80, 0x7F, 0xE0}, {0x80, 0x83, 0x7C, 0x72, 0x64, 0x68, 0x6A}},
+        {0x17, {0x80, 0x5D, 0x00}, {0x80, 0x81, 0x84, 0x7E, 0x8A, 0x92, 0x96, 0x98, 0x99}},
+    };
+    for (const auto &f : formats) {
+        SoundRig packed, plain;
+        packed.prepare(f.packed);
+        packed.send({0x40, 256 - 200, 0xD1, f.command, int(f.packed.size()) - 1, 0});
+        plain.prepare(f.samples);
+        plain.send({0x40, 256 - 200, 0xD1, 0x14, int(f.samples.size()) - 1, 0});
+        CHECK(packed.clocksToIrq(50000) == plain.clocksToIrq(50000));
+        CHECK(packed.card.take() == plain.card.take());
+    }
+    {
+        // How programs find an AdLib: its first timer, started at its shortest time.
+        SoundRig r;
+        r.fm(4, 0x60);
+        r.fm(4, 0x80);
+        CHECK((r.card.readFm(0) & 0xE0) == 0);
+        r.fm(2, 0xFF);
+        r.fm(4, 0x21);
+        r.card.tick(480);
+        CHECK((r.card.readFm(0) & 0xE0) == 0xC0);
+        r.fm(4, 0x60);
+        r.fm(4, 0x80);
+        CHECK((r.card.readFm(0) & 0xE0) == 0);
+        r.fm(3, 0xFE);
+        r.fm(4, 0x02);
+        r.card.tick(96 * 30);
+        CHECK((r.card.readFm(0) & 0xE0) == 0);
+        r.card.tick(96 * 3);
+        CHECK((r.card.readFm(0) & 0xE0) == 0xA0);
+    }
+    {
+        // A sine wave: frequency number 580 in block 4 is 440 Hz.
+        SoundRig r;
+        CHECK(r.pitch() == 0);
+        r.fm(0x40, 0x3F);
+        for (auto [reg, v] : {std::pair{0x23, 0x21}, {0x43, 0x00}, {0x63, 0xF0}, {0x83, 0x0F}, {0xA0, 580 & 0xFF}})
+            r.fm(reg, v);
+        CHECK(r.pitch() == 0);
+        r.fm(0xB0, 0x20 | 4 << 2 | 580 >> 8);
+        CHECK(close(r.pitch(), 440));
+        r.fm(0x23, 0x22);  // the second harmonic
+        CHECK(close(r.pitch(), 880));
+        r.fm(0xB0, 4 << 2 | 580 >> 8);
+        r.pitch();
+        CHECK(r.pitch() == 0);
+        // The bass drum is made from the last channel but two, without its key.
+        for (auto [reg, v] : {std::pair{0x50, 0x3F}, {0x33, 0x21}, {0x53, 0x00}, {0x73, 0xF0}, {0x93, 0x0F}, {0xA6, 580 & 0xFF},
+                              {0xB6, 2 << 2 | 580 >> 8}, {0xBD, 0x30}})
+            r.fm(reg, v);
+        CHECK(close(r.pitch(), 110));
+        r.fm(0xBD, 0x20);
+        r.pitch();
+        CHECK(r.pitch() == 0);
+    }
+    for (int chip = 0; chip < 2; ++chip) {
+        // The Game Blaster: 7.159 MHz / 512 x 16 / 256.
+        SoundRig r;
+        for (auto [reg, v] : {std::pair{0x02, 0xFF}, {0x0A, 0xFF}, {0x11, 0x04}, {0x14, 0x04}})
+            r.cms(chip, reg, v);
+        CHECK(r.pitch() == 0);
+        r.cms(chip, 0x1C, 0x01);
+        CHECK(close(r.pitch(), 873.9));
+        r.cms(chip, 0x18, 0x80);  // an envelope that keeps it silent
+        CHECK(r.pitch() == 0);
+        r.cms(chip, 0x18, 0x82);  // and one at the top
+        CHECK(close(r.pitch(), 873.9));
+        r.cms(chip, 0x14, 0x00);
+        r.cms(chip, 0x15, 0x04);  // noise
+        CHECK(r.pitch() > 1000);
+    }
+
+    // The same sound however it is asked for.
+    SoundRig a, b;
+    std::mt19937 random(5);
+    std::vector<uint8_t> data(3000);
+    for (uint8_t &v : data)
+        v = uint8_t(random());
+    for (SoundRig *r : {&a, &b}) {
+        r->prepare(data);
+        for (int reg = 0x20; reg < 0xF6; ++reg)
+            r->fm(reg, reg * 37 & 0xFF);
+        r->fm(0xBD, 0xFF);
+        for (int reg = 0; reg < 0x1A; ++reg)
+            r->cms(reg & 1, reg, reg * 91 & 0xFF);
+        r->cms(0, 0x1C, 1);
+        r->cms(1, 0x1C, 1);
+        r->send({0x40, 170, 0xD1, 0x75, 2999 & 0xFF, 2999 >> 8});
+    }
+    tickBoth(a.card, b.card, 3'000'000, 13);
+    CHECK(a.card.irq());
+    const std::vector<int16_t> samples = a.card.take();
+    CHECK(samples.size() > 30000 && samples == b.card.take());
 }
 
 // Into 32-bit protected mode with paging, a page fault, and back to the culprit.
@@ -1113,6 +1655,40 @@ void testValidation()
     CHECK(hasFatal(c));  // 32-bit code
 
     c = {};
+    c.machine = fb::MachineType::Generic486;
+    c.bios = fb::defaultBios(c.machine);
+    c.video = fb::VideoType::Vga;
+    c.ramKb = 65536;
+    c.ps2Mouse = true;
+    c.soundBlaster.fitted = true;
+    CHECK(c.bios == fb::BiosVersion::SeaBios && fb::validate(c).empty() && c.clockMhz() == 66 && c.hasPs2Mouse());
+    c.cpuMhz = 100;
+    CHECK(!hasFatal(c));
+    c.cpuMhz = 40;
+    CHECK(hasFatal(c));
+    c.cpuMhz = 0;
+    c.serial[0].type = fb::SerialType::Mouse;
+    CHECK(hasFatal(c));  // two mice
+    c.ps2Mouse = false;
+    CHECK(!hasFatal(c));
+    c.soundBlaster = {true, 0x230, 5};
+    CHECK(fb::validate(c).empty());
+    c.soundBlaster.irq = 2;
+    CHECK(!hasFatal(c) && fb::validate(c).size() == 1);  // a note about the VGA
+    c.soundBlaster.irq = 4;
+    CHECK(hasFatal(c));
+    c.soundBlaster = {true, 0x300, 5};
+    CHECK(hasFatal(c));
+    c.soundBlaster.fitted = false;
+    CHECK(!hasFatal(c));
+    c.bios = fb::BiosVersion::Atlas286;
+    CHECK(hasFatal(c));
+    c = {};
+    c.ps2Mouse = true;  // an XT has nowhere to connect it
+    c.soundBlaster.fitted = true;
+    CHECK(!hasFatal(c) && !c.hasPs2Mouse());
+
+    c = {};
     c.machine = fb::MachineType::Generic386;
     c.bios = fb::BiosVersion::Compaq1988May;
     c.floppies[0].type = fb::FloppyType::M1_44;
@@ -1231,8 +1807,13 @@ void testSameHardware()
     CHECK(!same([](Config &c) { c.floppies[1].type = fb::FloppyType::M1_44; }));
     CHECK(!same([](Config &c) { c.hardDisks[0].heads = 5; }));
     CHECK(!same([](Config &c) { c.serial[1].type = fb::SerialType::Mouse; }));
+    CHECK(!same([](Config &c) { c.machine = fb::MachineType::Generic486; }));
+    CHECK(!same([](Config &c) { c.ps2Mouse = true; }));
+    CHECK(!same([](Config &c) { c.soundBlaster.fitted = true; }));
+    CHECK(same([](Config &c) { c.soundBlaster.irq = 5; }));  // of a card that is not there
     a.machine = fb::MachineType::Xt5160;  // has nothing to recompile
     CHECK(same([](Config &c) { c.recompiler = true; }));
+    CHECK(same([](Config &c) { c.ps2Mouse = true; }));
 }
 
 void testPacing()
@@ -1316,6 +1897,14 @@ void testConfigFiles(const QDir &dir)
     CHECK(b.machine.machine == fb::MachineType::Generic386 && b.machine.bios == fb::BiosVersion::SeaBios);
     CHECK(b.machine.recompiler);
     CHECK(b.machine.cpuMhz == 40 && b.machine.ramKb == 16384 && b.machine.video == fb::VideoType::Vga);
+    CHECK(!b.machine.ps2Mouse && !b.machine.soundBlaster.fitted);
+    clone.machine.machine = fb::MachineType::Generic486;
+    clone.machine.cpuMhz = 100;
+    clone.machine.ps2Mouse = true;
+    clone.machine.soundBlaster = {true, 0x240, 5};
+    CHECK(saveConfig(cloneFile, clone, error) && loadConfig(cloneFile, b, error));
+    CHECK(b.machine.machine == fb::MachineType::Generic486 && b.machine.cpuMhz == 100 && b.machine.ps2Mouse);
+    CHECK(b.machine.soundBlaster.fitted && b.machine.soundBlaster.port == 0x240 && b.machine.soundBlaster.irq == 5);
     CHECK(loadConfig(file, b, error));
 
     // Images next to the config move with it.
@@ -1345,6 +1934,7 @@ void testConfigFiles(const QDir &dir)
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "at", "video": "cga", "ramKb": 640, "cpuMhz": 12})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "serial": [{"device": "modem"}]})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "ramKb": 9999})"));
+    CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "soundBlaster": {"port": "300"}})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "pc", "bios": "xt-1982-11-08", "video": "cga"})"));
     CHECK(!loadConfig(dir.filePath("absent.fluxbox"), b, error));
 }
@@ -1423,24 +2013,30 @@ void testSettingsDialog(const QDir &dir)
 void testKeymap()
 {
     auto code = [](int key, quint32 native, Qt::KeyboardModifiers modifiers = {}) {
-        return int(xtScancode(QKeyEvent(QEvent::KeyPress, key, modifiers, native, 0, 0)));
+        return int(pcScancode(QKeyEvent(QEvent::KeyPress, key, modifiers, native, 0, 0)));
     };
     // Without hardware codes, by Qt key.
     CHECK(code(Qt::Key_A, 0) == 0x1E);
     CHECK(code(Qt::Key_ParenLeft, 0, Qt::ShiftModifier) == 0x0A);
     CHECK(code(Qt::Key_F10, 0) == 0x44);
     CHECK(code(Qt::Key_F11, 0) == 0);
-    CHECK(code(Qt::Key_Up, 0) == 0x48);
+    CHECK(code(Qt::Key_Up, 0) == 0x148);
+    CHECK(code(Qt::Key_Up, 0, Qt::KeypadModifier) == 0x48);
     CHECK(code(Qt::Key_8, 0, Qt::KeypadModifier) == 0x48);
+    CHECK(code(Qt::Key_Pause, 0) == 0x145);
     CHECK(code(Qt::Key_8, 0) == 0x09);
 #ifdef Q_OS_WIN
     CHECK(code(Qt::Key_Q, 0x1E) == 0x1E);  // AZERTY: position wins over the letter
     CHECK(code(Qt::Key_Shift, 0x36) == 0x36);
-    CHECK(code(Qt::Key_Up, 0x148) == 0x48);
-    CHECK(code(Qt::Key_Control, 0x11D) == 0x1D);
-    CHECK(code(Qt::Key_Enter, 0x11C) == 0x1C);
+    CHECK(code(Qt::Key_Shift, 0x136) == 0x36);
+    CHECK(code(Qt::Key_Up, 0x148) == 0x148 && code(Qt::Key_Up, 0x48, Qt::KeypadModifier) == 0x48);
+    CHECK(code(Qt::Key_Control, 0x11D) == 0x11D);
+    CHECK(code(Qt::Key_Enter, 0x11C) == 0x11C);
+    CHECK(code(Qt::Key_Less, 0x56) == 0x56);
+    CHECK(code(Qt::Key_NumLock, 0x145) == 0x45 && code(Qt::Key_Pause, 0x45) == 0x145);
+    CHECK(code(Qt::Key_VolumeUp, 0x130) == 0 && code(Qt::Key_Meta, 0x15B) == 0);
     CHECK(code(Qt::Key_F11, 0x57) == 0 && code(Qt::Key_F12, 0x58) == 0);  // host shortcuts
-    CHECK(code(Qt::Key_Cancel, 0x146, Qt::ControlModifier) == 0x46);      // Ctrl+Break
+    CHECK(code(Qt::Key_Cancel, 0x146, Qt::ControlModifier) == 0x146);     // Ctrl+Break
 #endif
 }
 
@@ -1460,13 +2056,17 @@ int main(int argc, char **argv)
     testPit();
     testPitSkip();
     testQuietClocks(dir);
-    testScheduling();
+    testScheduling(false);
+    testScheduling(true);
     testClock();
     testFpu();
     testFpu387();
     testCoprocessorBus();
+    test486();
     testPaging();
     testKeyboardController();
+    testPs2();
+    testSoundBlaster();
     testSerial();
     testAtDisk(dir);
     testEga();
