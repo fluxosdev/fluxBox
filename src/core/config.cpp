@@ -128,7 +128,8 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
 
     if (c.isAt()) {
         const std::vector<int> speeds = cpuSpeeds(c.machine, c.customBios.empty() ? bios.maxMhz : 0);
-        if (std::find(speeds.begin(), speeds.end(), c.clockMhz()) == speeds.end())
+        // No speed suits a BIOS for much slower machines, but that it does not fit is reported above.
+        if (!speeds.empty() && std::find(speeds.begin(), speeds.end(), c.clockMhz()) == speeds.end())
             issues.push_back({true, "The processor cannot run at " + std::to_string(c.clockMhz())
                                         + " MHz: with this machine and BIOS it takes " + std::to_string(speeds.front())
                                         + " to " + std::to_string(speeds.back()) + " MHz."});

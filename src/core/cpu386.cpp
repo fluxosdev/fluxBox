@@ -1975,8 +1975,12 @@ template <typename T, typename W> void Cpu386::stringOp(uint8_t op)
     case 0x6C: {  // INS
         const uint16_t port = uint16_t(s.regs[EDX]);
         checkPort(port, sizeof(T));
-        translate(linear(ES, di, sizeof(T), true), true, userLevel());
-        write<T>(ES, di, in<T>(port));
+        // What the port gives would be lost if writing it failed.
+        const uint32_t to = linear(ES, di, sizeof(T), true);
+        translate(to, true, userLevel());
+        checkAlignment(to, sizeof(T), true, userLevel());
+        translate(to + uint32_t(sizeof(T)) - 1, true, userLevel());
+        writeLinear<T>(to, in<T>(port), userLevel());
         moveTarget();
         break;
     }

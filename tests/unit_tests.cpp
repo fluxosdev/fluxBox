@@ -24,6 +24,7 @@
 #include "ui/settings_dialog.h"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QKeyEvent>
@@ -508,6 +509,11 @@ void testFpu387()
     fpuRun(fpu, {0x3E3});
     fpuLoad(fpu, 0x500, -0.75);
     CHECK(is(fpuRun(fpu, {0x1F0}), 0xBFFD, 0xCF901F5CE48EAD21));
+    fpuRun(fpu, {0x3E3});
+    fpuLoad(fpu, 0x500, 0x1p62);  // near the end of the range
+    CHECK(is(fpuRun(fpu, {0x1F2}), 0x3FFF, 0x8000000000000000) && !(condition() & 0x0400));
+    fpuRun(fpu, {0x5D8});
+    CHECK(fpuStore<double>(fpu, 0x510) == 0.98826873004371843);
 
     // FPREM1 rounds the quotient to the nearest: 33 - 7 * 5.
     fpuRun(fpu, {0x3E3});
@@ -526,9 +532,10 @@ void testFpu387()
 // One megabyte of memory and nothing else.
 struct RamBus : fb::CpuBus {
     std::vector<uint8_t> ram = std::vector<uint8_t>(0x100000);
+    int portReads = 0;
     uint8_t memRead(uint32_t a) override { return ram[a & 0xFFFFF]; }
     void memWrite(uint32_t a, uint8_t v) override { ram[a & 0xFFFFF] = v; }
-    uint8_t ioRead(uint16_t) override { return 0xFF; }
+    uint8_t ioRead(uint16_t) override { ++portReads; return 0xFF; }
     void ioWrite(uint16_t, uint8_t) override {}
     bool interruptPending() override { return false; }
     uint8_t interruptAcknowledge() override { return 0; }
@@ -608,6 +615,27 @@ void testCoprocessorBus()
     run({0xDB, 0xE4, 0xD9, 0x06, 0x04, 0x00, 0x9B, 0xD9, 0x36, 0x00, 0x04}, 20);
     CHECK(bus.word(0x12706) == 0x102 && bus.word(0x12708) == 0);
     CHECK(bus.word(0x1270A) == 4 && bus.word(0x1270C) == 0x1230);
+}
+
+// The table at 800h, with something in the bytes that LOADALL skips.
+void testLoadAll()
+{
+    using fb::Cpu286;
+    for (const uint8_t msw : {uint8_t(0x00), uint8_t(0x0E)}) {
+        RamBus bus;
+        Cpu286 cpu(bus);
+        cpu.loadRealSegment(Cpu286::CS, 0);
+        cpu.s.ip = 0x100;
+        bus.load(0x100, {0x0F, 0x05});
+        std::fill_n(bus.ram.begin() + 0x800, 0x66, uint8_t(0xFF));
+        bus.load(0x806, {msw, 0});
+        bus.load(0x818, {0x02, 0x00, 0x34, 0x12});  // flags, IP
+        bus.load(0x834, {0x78, 0x56});              // AX
+        bus.load(0x83C, {0x00, 0x00, 0x02, 0x93, 0xFF, 0xFF});  // CS at 20000h
+        cpu.step();
+        CHECK(cpu.s.msw == (0xFFF0 | msw));
+        CHECK(cpu.s.ip == 0x1234 && cpu.s.regs[Cpu286::AX] == 0x5678 && cpu.s.seg[Cpu286::CS].base == 0x20000);
+    }
 }
 
 // What the 80486 has and the 80386 does not.
@@ -751,6 +779,25 @@ void test486()
         r.go();
         CHECK(r.exception() == (bits == 3 ? 17 : 13) && r.bus.word(r.reg(Cpu386::ESP)) == 0);
         CHECK(r.bus.word(r.reg(Cpu386::ESP) + 4) == (bits == 3 ? 0x4005 : 0x400A));
+    }
+    // INSW and INSD from user mode, and then HLT, which it may not. A port must not be read
+    // when the destination turns out to be bad: what it gave would be lost.
+    struct Input { bool is486, align, wide; uint32_t to; int exception, reads; };
+    for (const Input &in : {Input{false, false, false, 0x6001, 13, 2}, {true, false, false, 0x6001, 13, 2},
+                            {true, true, false, 0x6000, 13, 2}, {true, true, true, 0x6004, 13, 4},
+                            {true, true, false, 0x6001, 17, 0}, {true, true, true, 0x6002, 17, 0},
+                            {false, false, false, 0x4FFF, 14, 0}, {true, false, true, 0x4FFD, 14, 0}}) {
+        Rig r(in.is486);
+        if (in.wide)
+            protect(r, true, {0x6D, 0xF4});
+        else
+            protect(r, true, {0x66, 0x6D, 0xF4});
+        r.cpu.s.cr0 |= in.align ? uint32_t(Cpu386::AM) : 0;
+        r.cpu.s.eflags |= 0x3000 | (in.align ? uint32_t(Cpu386::AC) : 0);
+        r.reg(Cpu386::EDI) = in.to;
+        r.go();
+        CHECK(r.exception() == in.exception && r.bus.portReads == in.reads);
+        CHECK(r.reg(Cpu386::EDI) == in.to + uint32_t(in.reads));
     }
     for (bool invalidate : {true, false}) {
         // MOV AL,[6000]; page 6 becomes page 7; INVLPG [6123]; MOV AH,[6000].
@@ -1653,6 +1700,10 @@ void testValidation()
     c.bios = fb::BiosVersion::SeaBios;
     c.video = fb::VideoType::Vga;
     CHECK(hasFatal(c));  // 32-bit code
+    c.machine = fb::MachineType::Generic386;
+    c.bios = fb::BiosVersion::At1985Nov;
+    c.floppyDrives = 1;
+    CHECK(hasFatal(c) && fb::validate(c).size() == 1);  // only for another machine; it has no speeds to suggest
 
     c = {};
     c.machine = fb::MachineType::Generic486;
@@ -2008,6 +2059,19 @@ void testSettingsDialog(const QDir &dir)
     CHECK(searched(typed));
     SettingsDialog::setChosenPath(folder, chosen);
     CHECK(searched(chosen) && !searched(typed));
+
+    // The usual speed is the machine's, whichever BIOS it has.
+    c = {};
+    c.machine.machine = fb::MachineType::Generic386;
+    c.machine.bios = fb::BiosVersion::SeaBios;
+    const SettingsDialog clone(c);
+    CHECK(clone.config().machine.clockMhz() == 33);
+    for (QComboBox *box : clone.findChildren<QComboBox *>())
+        if (const int i = box->findText("Atlas", Qt::MatchContains); i >= 0)
+            box->setCurrentIndex(i);
+    CHECK(clone.config().machine.bios == fb::BiosVersion::Atlas286 && clone.config().machine.clockMhz() == 33);
+    c.machine.bios = fb::BiosVersion::Atlas286;
+    CHECK(SettingsDialog(c).config().machine.clockMhz() == 33);
 }
 
 void testKeymap()
@@ -2062,6 +2126,7 @@ int main(int argc, char **argv)
     testFpu();
     testFpu387();
     testCoprocessorBus();
+    testLoadAll();
     test486();
     testPaging();
     testKeyboardController();

@@ -1035,7 +1035,7 @@ void Fpu::tangent()
         return;
     if (n.kind == Num::Infinite && !invalid(r))
         return;
-    if (n.kind == Num::Finite && n.exponent < kBias + 61) {
+    if (n.kind == Num::Finite && n.exponent < kBias + 63) {
         Wide sine, cosine;
         const int64_t turns = Wide::sineAndCosine(Wide::from(n), sine, cosine);
         r = pack(turns & 1 ? -(cosine / sine) : sine / cosine);

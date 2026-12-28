@@ -1373,7 +1373,7 @@ void Cpu286::loadAll()
         return Segment{selector, word(at) | uint32_t(high & 0xFF) << 16, word(at + 4), uint8_t(high >> 8)};
     };
     const uint16_t pe = s.msw & PE;  // LOADALL cannot leave protected mode
-    s.msw = uint16_t(word(0x04) | 0xFFF0 | pe);
+    s.msw = uint16_t(word(0x06) | 0xFFF0 | pe);
     s.flags = uint16_t((word(0x18) & 0x7FD5) | AlwaysSet);
     s.ip = word(0x1A);
     static const int order[8] = {DI, SI, BP, SP, BX, DX, CX, AX};

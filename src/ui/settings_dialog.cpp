@@ -451,7 +451,7 @@ void SettingsDialog::fillCpuList(int preferredMhz)
     fb::MachineConfig usual;
     usual.machine = machine();
     usual.bios = bios();
-    selectData(cpu_, preferredMhz ? preferredMhz : usual.is486() ? usual.clockMhz() : info.mhz);
+    selectData(cpu_, preferredMhz ? preferredMhz : usual.clockMhz());
 }
 
 EmulatorConfig SettingsDialog::config() const
