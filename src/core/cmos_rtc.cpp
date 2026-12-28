@@ -11,7 +11,7 @@ enum Register { A = 0x0A, B = 0x0B, C = 0x0C, D = 0x0D };
 int daysInMonth(int month, int year)
 {
     static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    return month == 2 && year % 4 == 0 ? 29 : days[(month - 1) % 12];
+    return month == 2 && year % 4 == 0 ? 29 : days[(month + 11) % 12];  // a program may set month 0
 }
 } // namespace
 

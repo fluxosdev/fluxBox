@@ -2143,7 +2143,11 @@ Recompiled386 &Recompiler386::translate(const Key &key, const uint8_t *host, uin
         page = std::make_unique<C::CodePage>();
         page->host = host;
     }
-    Block &b = storage_.emplace_back();
+    if (spare_.empty())
+        spare_.push_back(&storage_.emplace_back());
+    Block &b = *spare_.back();
+    spare_.pop_back();
+    b = {};
     b.host = key.host;
     b.eip = key.eip;
     b.mode = key.mode;
@@ -2188,9 +2192,13 @@ void Recompiler386::invalidate(Block &b)
     for (uint16_t slot : b.entries)
         if (jumps_[slot].block == &b)
             jumps_[slot] = {};
-    b.code = nullptr;
     blocks_.erase({b.host, b.eip, b.mode});
     std::erase(b.page->blocks, &b);
+    // Links refer to a block with code until the next flush, which comes when the
+    // memory for code is full. One without code would never bring that about.
+    if (!b.code)
+        spare_.push_back(&b);
+    b.code = nullptr;
 }
 
 void Recompiler386::flush()
@@ -2200,6 +2208,7 @@ void Recompiler386::flush()
     links_.clear();
     lastLink_ = -1;
     storage_.clear();
+    spare_.clear();
     std::fill(jumps_.begin(), jumps_.end(), JumpEntry{});
     next_ = start_;
     cpu_.gen_.leave = true;

@@ -1,4 +1,4 @@
-// Tests that need no ROM images: chips, disk images and configuration files.
+// Tests that need no ROM images: chips, disk images, configuration files and settings.
 #include "fpu_vectors.h"
 
 #include "core/cmos_rtc.h"
@@ -15,11 +15,15 @@
 #include "core/serial_devices.h"
 #include "core/vga.h"
 #include "ui/config_file.h"
+#include "ui/emulator_thread.h"
 #include "ui/keymap.h"
+#include "ui/settings_dialog.h"
 
+#include <QApplication>
 #include <QDir>
 #include <QFile>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QTemporaryDir>
 
 #include <algorithm>
@@ -27,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -409,6 +414,20 @@ void testClock()
     rtc.write(0x42);  // periodic interrupts
     rtc.tick(4772727 / 1000);
     CHECK(rtc.irq());
+
+    // Nothing stops a program from setting month 0. It has 31 days.
+    auto midnight = [&](uint8_t day) {
+        for (const auto &[index, v] : {std::pair<uint8_t, uint8_t>{0, 0x59}, {2, 0x59}, {4, 0x23}, {7, day}, {8, 0}}) {
+            rtc.select(index);
+            rtc.write(v);
+        }
+        for (int i = 0; i < 4772727; i += 100)
+            rtc.tick(100);
+    };
+    midnight(0x30);
+    CHECK(reg(7) == 0x31 && reg(8) == 0);
+    midnight(0x31);
+    CHECK(reg(7) == 1 && reg(8) == 1);
 }
 
 void testKeyboardController()
@@ -786,6 +805,48 @@ void testValidation()
     CHECK(hasFatal(c));  // 32-bit code
 }
 
+// What makes the settings dialog offer to restart a running machine.
+void testSameHardware()
+{
+    fb::MachineConfig a;
+    a.machine = fb::MachineType::Generic386;
+    a.hardDisks[0] = {"a.img", 306, 4, 17};
+    auto same = [&a](auto change) {
+        fb::MachineConfig b = a;
+        change(b);
+        return fb::sameHardware(a, b);
+    };
+    using Config = fb::MachineConfig;
+    CHECK(same([](Config &) {}));
+    CHECK(same([](Config &c) { c.floppies[0].image = "b.img"; }));
+    CHECK(!same([](Config &c) { c.machine = fb::MachineType::Generic286; }));
+    CHECK(!same([](Config &c) { c.cpuMhz = 40; }));
+    CHECK(!same([](Config &c) { c.fpu = true; }));
+    CHECK(!same([](Config &c) { c.recompiler = true; }));
+    CHECK(!same([](Config &c) { c.ramKb = 4096; }));
+    CHECK(!same([](Config &c) { c.video = fb::VideoType::Vga; }));
+    CHECK(!same([](Config &c) { c.floppies[1].type = fb::FloppyType::M1_44; }));
+    CHECK(!same([](Config &c) { c.hardDisks[0].heads = 5; }));
+    CHECK(!same([](Config &c) { c.serial[1].type = fb::SerialType::Mouse; }));
+    a.machine = fb::MachineType::Xt5160;  // has nothing to recompile
+    CHECK(same([](Config &c) { c.recompiler = true; }));
+}
+
+void testPacing()
+{
+    constexpr int64_t kClockHz = fb::Machine::kClockHz;
+    constexpr qint64 kSecond = 1'000'000'000;
+    CHECK(EmulatorThread::clocksOwed(0, kSecond / 100, 100) == kClockHz / 100);
+    CHECK(EmulatorThread::clocksOwed(500, kSecond / 100, 200) == 500 + kClockHz / 100 * 2);
+    CHECK(EmulatorThread::clocksOwed(-500, 0, 100) == -500);
+    // After a pause it catches up on a tenth of a second at most. The computer can
+    // have been asleep for any time.
+    for (qint64 minutes : {1, 30, 33, 45, 60, 100, 480, 60 * 24 * 30}) {
+        CHECK(EmulatorThread::clocksOwed(0, minutes * 60 * kSecond, 100) == kClockHz / 10);
+        CHECK(EmulatorThread::clocksOwed(0, minutes * 60 * kSecond, 1000) == kClockHz / 10 * 10);
+    }
+}
+
 void testConfigFiles(const QDir &dir)
 {
     EmulatorConfig a;
@@ -911,6 +972,28 @@ void testRoms()
     CHECK(missing.size() == 2);  // Atlas, and IBM's VGA ROM
 }
 
+// A geometry that was entered for one disk image must not be used for another.
+void testSettingsDialog(const QDir &dir)
+{
+    EmulatorConfig c;
+    c.machine.hardDisks[0] = {toPath(dir.filePath("small.img")), 306, 4, 17};
+    const SettingsDialog dialog(c);
+    auto disk = [&dialog] { return dialog.config().machine.hardDisks[0]; };
+    QLineEdit *path = nullptr;
+    for (QLineEdit *edit : dialog.findChildren<QLineEdit *>())
+        if (edit->text() == QDir::toNativeSeparators(dir.filePath("small.img")))
+            path = edit;
+    CHECK(path);
+    if (!path)
+        return;
+    CHECK(disk().cylinders == 306 && disk().heads == 4 && disk().sectors == 17);
+    SettingsDialog::setChosenPath(path, dir.filePath("small.img"));
+    CHECK(disk().cylinders == 306 && disk().heads == 4 && disk().sectors == 17);
+    SettingsDialog::setChosenPath(path, dir.filePath("big.img"));
+    CHECK(fromPath(disk().image) == dir.filePath("big.img"));
+    CHECK(disk().cylinders == 0 && disk().heads == 0 && disk().sectors == 0);
+}
+
 void testKeymap()
 {
     auto code = [](int key, quint32 native, Qt::KeyboardModifiers modifiers = {}) {
@@ -936,8 +1019,10 @@ void testKeymap()
 
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    const QApplication application(argc, argv);
     QTemporaryDir temporary;
     if (!temporary.isValid()) {
         std::puts("cannot create a temporary folder");
@@ -958,8 +1043,11 @@ int main()
     testVga();
     testDiskImages(dir);
     testValidation();
+    testSameHardware();
+    testPacing();
     testConfigFiles(dir);
     testRoms();
+    testSettingsDialog(dir);
     testKeymap();
     std::printf(failures ? "%d checks failed\n" : "all checks passed\n", failures);
     return failures ? 1 : 0;

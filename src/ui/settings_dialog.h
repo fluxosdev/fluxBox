@@ -22,6 +22,9 @@ public:
 
     EmulatorConfig config() const;
 
+    // Puts the choice of a file dialog into a field, as if it had been typed.
+    static void setChosenPath(QLineEdit *edit, const QString &file);
+
 private:
     struct FloppyRow {
         QLineEdit *path;

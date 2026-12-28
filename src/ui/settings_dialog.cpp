@@ -137,6 +137,15 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
 fb::MachineType SettingsDialog::machine() const { return fb::MachineType(machine_->currentData().toInt()); }
 fb::BiosVersion SettingsDialog::bios() const { return fb::BiosVersion(bios_->currentData().toInt()); }
 
+void SettingsDialog::setChosenPath(QLineEdit *edit, const QString &file)
+{
+    const QString text = QDir::toNativeSeparators(file);
+    if (text == edit->text())
+        return;
+    edit->setText(text);
+    emit edit->textEdited(text);
+}
+
 QWidget *SettingsDialog::pathRow(QLineEdit *edit, const QString &title, const QString &filter,
                                  bool folder, QWidget *extra, bool save)
 {
@@ -154,7 +163,7 @@ QWidget *SettingsDialog::pathRow(QLineEdit *edit, const QString &title, const QS
                                                                    QFileDialog::DontConfirmOverwrite)
                                     : QFileDialog::getOpenFileName(this, title, edit->text(), filter);
         if (!file.isEmpty())
-            edit->setText(QDir::toNativeSeparators(file));
+            setChosenPath(edit, file);
     });
     return row;
 }

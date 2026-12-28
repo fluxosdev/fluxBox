@@ -31,23 +31,6 @@ constexpr int kMaxRecent = 8;
 QString configFilter() { return MainWindow::tr("fluxBox configurations (*.fluxbox);;All files (*)"); }
 QString diskFilter() { return MainWindow::tr("Disk images (*.img *.ima *.dsk);;All files (*)"); }
 
-bool sameHardware(const fb::MachineConfig &a, const fb::MachineConfig &b)
-{
-    auto sameDisk = [](const fb::HardDiskConfig &x, const fb::HardDiskConfig &y) {
-        return x.image == y.image && x.cylinders == y.cylinders && x.heads == y.heads
-               && x.sectors == y.sectors;
-    };
-    auto samePort = [](const fb::SerialConfig &x, const fb::SerialConfig &y) {
-        return x.type == y.type && x.file == y.file;
-    };
-    return a.machine == b.machine && a.bios == b.bios && a.customBios == b.customBios && a.ramKb == b.ramKb
-           && a.cpuMhz == b.cpuMhz && a.fpu == b.fpu && a.video == b.video && a.customVideoBios == b.customVideoBios
-           && a.floppyDrives == b.floppyDrives && a.floppyType(0) == b.floppyType(0)
-           && a.floppyType(1) == b.floppyType(1) && a.romDirectory == b.romDirectory
-           && samePort(a.serial[0], b.serial[0]) && samePort(a.serial[1], b.serial[1])
-           && sameDisk(a.hardDisks[0], b.hardDisks[0]) && sameDisk(a.hardDisks[1], b.hardDisks[1]);
-}
-
 } // namespace
 
 MainWindow::MainWindow() : audio_(std::make_unique<AudioOutput>())

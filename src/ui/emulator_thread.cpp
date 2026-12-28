@@ -39,10 +39,18 @@ void EmulatorThread::runPosted()
         w(*machine_);
 }
 
+int64_t EmulatorThread::clocksOwed(int64_t owed, qint64 elapsed, int speed)
+{
+    constexpr int64_t kMaxLag = fb::Machine::kClockHz / 10;  // give up catching up after this
+    // The computer may have been asleep. Half an hour of nanoseconds would overflow below.
+    elapsed = std::min<qint64>(elapsed, 60'000'000'000);
+    owed += elapsed * fb::Machine::kClockHz / 1'000'000'000 * speed / 100;
+    return std::min(owed, kMaxLag * std::max(1, speed / 100));
+}
+
 void EmulatorThread::run()
 {
     constexpr int64_t kSlice = fb::Machine::kClockHz / 500;    // 2 ms
-    constexpr int64_t kMaxLag = fb::Machine::kClockHz / 10;    // give up catching up after this
     constexpr qint64 kFrameNs = 15'000'000;                    // display updates, at most
 
     QElapsedTimer timer;
@@ -66,9 +74,8 @@ void EmulatorThread::run()
             last = now;
             owed = 0;
         } else {
-            owed += (now - last) * fb::Machine::kClockHz / 1'000'000'000 * speed / 100;
+            owed = clocksOwed(owed, now - last, speed);
             last = now;
-            owed = std::min(owed, kMaxLag * std::max(1, speed / 100));
             while (owed >= kSlice && !stop_) {
                 const int64_t before = machine_->clock();
                 machine_->run(kSlice);

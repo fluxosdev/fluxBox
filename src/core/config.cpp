@@ -164,4 +164,22 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
     return issues;
 }
 
+bool sameHardware(const MachineConfig &a, const MachineConfig &b)
+{
+    auto sameDisk = [](const HardDiskConfig &x, const HardDiskConfig &y) {
+        return x.image == y.image && x.cylinders == y.cylinders && x.heads == y.heads
+               && x.sectors == y.sectors;
+    };
+    auto samePort = [](const SerialConfig &x, const SerialConfig &y) {
+        return x.type == y.type && x.file == y.file;
+    };
+    return a.machine == b.machine && a.bios == b.bios && a.customBios == b.customBios && a.ramKb == b.ramKb
+           && a.cpuMhz == b.cpuMhz && a.fpu == b.fpu
+           && (a.recompiler == b.recompiler || !a.is386()) && a.video == b.video && a.customVideoBios == b.customVideoBios
+           && a.floppyDrives == b.floppyDrives && a.floppyType(0) == b.floppyType(0)
+           && a.floppyType(1) == b.floppyType(1) && a.romDirectory == b.romDirectory
+           && samePort(a.serial[0], b.serial[0]) && samePort(a.serial[1], b.serial[1])
+           && sameDisk(a.hardDisks[0], b.hardDisks[0]) && sameDisk(a.hardDisks[1], b.hardDisks[1]);
+}
+
 } // namespace fb

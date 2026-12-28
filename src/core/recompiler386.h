@@ -63,6 +63,8 @@ public:
     void written(Cpu386::CodePage &page, uint32_t offset, uint32_t size);
     void written(const uint8_t *page, uint32_t offset);
 
+    size_t storedBlocks() const { return storage_.size(); }  // for tests
+
 private:
     friend class Compiler386;
     using Block = Recompiled386;
@@ -124,6 +126,7 @@ private:
     std::unordered_map<Key, Block *, KeyHash> blocks_;
     std::unordered_map<const uint8_t *, std::unique_ptr<Cpu386::CodePage>> pages_;
     std::deque<Block> storage_;
+    std::vector<Block *> spare_;  // those of them that can be used again
     std::vector<Link> links_;
     std::vector<JumpEntry> jumps_ = std::vector<JumpEntry>(kJumpEntries);
 

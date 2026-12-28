@@ -114,4 +114,8 @@ struct ConfigIssue {
 };
 std::vector<ConfigIssue> validate(const MachineConfig &config);
 
+// False if a running machine has to be restarted to turn `a` into `b`. Other
+// diskettes do not take that.
+bool sameHardware(const MachineConfig &a, const MachineConfig &b);
+
 } // namespace fb

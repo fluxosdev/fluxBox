@@ -5,6 +5,7 @@
 //
 // Prints what went wrong first, with the program; exits non-zero if anything did.
 #include "core/cpu386.h"
+#include "core/recompiler386.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -508,6 +509,38 @@ bool runProgram(Side &reference, Side &tested, uint32_t seed, Mode mode, Totals 
     return false;
 }
 
+// Instructions that cross a page are not translated, but looked at again now and
+// then. That must not take more memory every time.
+bool staysSmall()
+{
+    const auto side = std::make_unique<Side>();
+    Cpu386 &cpu = side->cpu;
+    if (!cpu.enableRecompiler())
+        return false;
+    cpu.reset();
+    constexpr uint32_t kCrossings = 8;
+    for (uint32_t i = 0; i < kCrossings; ++i) {
+        const uint32_t end = kCode + (i + 1) * 0x1000, next = kCode + ((i + 1) % kCrossings + 1) * 0x1000 - 2;
+        side->bus.ram[end - 2] = 0xB8;  // MOV EAX,0
+        put32(side->bus, end - 1, 0);
+        side->bus.ram[end + 3] = 0xE9;  // JMP next
+        put32(side->bus, end + 4, next - (end + 8));
+    }
+    cpu.s.cr0 |= Cpu386::PE;
+    cpu.s.seg[Cpu386::CS] = {0x08, 0x9B, true, 0, 0xFFFFFFFF};
+    cpu.s.eip = kCode + 0x1000 - 2;
+    auto run = [&](int64_t clocks) {
+        for (const int64_t end = side->clocks + clocks; side->clocks < end;)
+            side->clocks += cpu.run(1000);
+        return cpu.recompiler()->storedBlocks();
+    };
+    const size_t before = run(1'000'000), after = run(50'000'000);
+    if (before && after == before)
+        return true;
+    std::printf("FAILED: %zu blocks have become %zu\n", before, after);
+    return false;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -533,7 +566,7 @@ int main(int argc, char **argv)
         std::puts("FAILED: the system does not allow generated code");
         return 1;
     }
-    int failures = 0;
+    int failures = !staysSmall();
     for (int mode = 0; mode < 4; ++mode) {
         if (only >= 0 && mode != only)
             continue;

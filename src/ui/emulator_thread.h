@@ -31,6 +31,10 @@ public:
     // Latest completed frame.
     fb::Frame frame() const;
 
+    // How far behind real time a machine is, in clocks, `elapsed` nanoseconds after
+    // it was `owed` clocks behind.
+    static int64_t clocksOwed(int64_t owed, qint64 elapsed, int speed);
+
 signals:
     void frameReady();
     // Once a second: achieved speed relative to a real machine.

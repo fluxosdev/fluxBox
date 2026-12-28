@@ -56,6 +56,7 @@ public:
     // From then on use run(), which has the same results and clock counts as step().
     static bool canRecompile();
     bool enableRecompiler();
+    const Recompiler386 *recompiler() const { return recompiler_.get(); }
     // Executes instructions for about `clocks` and returns the clocks they took. It
     // comes back early around every port access, so that the board can bring its
     // devices up to date. The coprocessor has been ticked for the clocks returned.
