@@ -105,6 +105,7 @@ uint8_t Vga::ioRead(uint16_t port)
 
 void Vga::ioWrite(uint16_t port, uint8_t v)
 {
+    pictureChanged();
     switch (port) {
     case 0x3C6: dacMask_ = v; return;
     case 0x3C7: case 0x3C8:
@@ -155,13 +156,6 @@ int Vga::fontOffset(bool second) const
     return Ega::fontOffset(second) + extra * 0x2000;
 }
 
-uint16_t Vga::mapAddress(uint16_t counter, int rowScan) const
-{
-    if (crtc_[0x14] & 0x40)
-        return uint16_t(counter << 2 | counter >> 14);
-    return Ega::mapAddress(counter, rowScan);
-}
-
 // An entry in the DAC, rather than a colour. The colour select register gives
 // the top bits.
 uint8_t Vga::monitorColour(uint8_t v) const
@@ -186,7 +180,7 @@ void Vga::lineDrawn()
 
 void Vga::finishFrame()
 {
-    if (width_ > 0 && lines_ > 0) {
+    if (width_ > 0 && lines_ > 0 && !frameSettled()) {
         frame_.width = width_;
         frame_.height = lines_;
         frame_.rgb.resize(size_t(width_) * size_t(lines_));

@@ -37,6 +37,7 @@ public:
     const DiskImage *image(int drive) const { return drive_[drive].image.get(); }
 
     void tick(int clocks);
+    int quietClocks() const;  // see quiet.h
     bool irq() const { return (dor_ & 0x08) && (commandIrq_ || seekIrq_); }
 
     uint8_t read(int port);               // port & 7

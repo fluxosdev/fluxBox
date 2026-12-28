@@ -13,7 +13,13 @@ constexpr uint32_t kAddressMask = 0xFFFFFF;
 constexpr uint8_t kRealAccess = 0x93;  // present, writable, accessed
 constexpr int kMaxInstruction = 10;    // longer ones are a protection fault
 
-bool parityEven(uint8_t v) { return !(std::popcount(v) & 1); }
+constexpr std::array<bool, 256> kParityEven = [] {
+    std::array<bool, 256> t{};
+    for (unsigned i = 0; i < 256; ++i)
+        t[i] = !(std::popcount(i) & 1);
+    return t;
+}();
+bool parityEven(uint8_t v) { return kParityEven[v]; }
 } // namespace
 
 void Cpu286::reset()
@@ -29,6 +35,7 @@ void Cpu286::reset()
     s.idt = {0, 0x03FF};
     s.gdt = {0, 0xFFFF};
     halted_ = shutdown_ = inhibitInterrupts_ = inRep_ = waiting_ = false;
+    memory_.flush();
 }
 
 void Cpu286::loadRealSegment(int reg, uint16_t selector)
@@ -43,35 +50,38 @@ void Cpu286::loadRealSegment(int reg, uint16_t selector)
 uint8_t Cpu286::busRead8(uint32_t a)
 {
     ++busCycles_;
-    return bus_.memRead(a & kAddressMask);
+    return memory_.read(a & kAddressMask);
 }
 
 uint16_t Cpu286::busRead16(uint32_t a)
 {
     busCycles_ += a & 1 ? 2 : 1;
-    const uint8_t lo = bus_.memRead(a & kAddressMask);
-    return uint16_t(lo | bus_.memRead((a + 1) & kAddressMask) << 8);
+    const uint8_t lo = memory_.read(a & kAddressMask);
+    return uint16_t(lo | memory_.read((a + 1) & kAddressMask) << 8);
 }
 
 void Cpu286::busWrite8(uint32_t a, uint8_t v)
 {
     ++busCycles_;
-    bus_.memWrite(a & kAddressMask, v);
+    memory_.write(a & kAddressMask, v);
 }
 
 void Cpu286::busWrite16(uint32_t a, uint16_t v)
 {
     busCycles_ += a & 1 ? 2 : 1;
-    bus_.memWrite(a & kAddressMask, uint8_t(v));
-    bus_.memWrite((a + 1) & kAddressMask, uint8_t(v >> 8));
+    memory_.write(a & kAddressMask, uint8_t(v));
+    memory_.write((a + 1) & kAddressMask, uint8_t(v >> 8));
 }
 
 void Cpu286::check(const Segment &g, uint16_t off, int size, bool write, bool stack) const
 {
+    const unsigned last = unsigned(off) + unsigned(size) - 1;
+    // Writable data that grows upwards, which is nearly everything.
+    if ((g.access & 0x1E) == 0x12 && last <= g.limit)
+        return;
     const bool data = (g.access & 0x18) == 0x10;
     if (write ? !data || !(g.access & 0x02) : !data && (g.access & 0x1A) != 0x1A)
         gp();
-    const unsigned last = unsigned(off) + unsigned(size) - 1;
     const bool expandDown = data && (g.access & 0x04);
     if (expandDown ? off <= g.limit || last > 0xFFFF : last > g.limit)
         faultCode(stack && protectedMode() ? 12 : 13, 0);
@@ -133,7 +143,7 @@ uint8_t Cpu286::fetch8()
 {
     if (++length_ > kMaxInstruction || s.ip > s.seg[CS].limit)
         gp();
-    return bus_.memRead((s.seg[CS].base + s.ip++) & kAddressMask);
+    return memory_.read((s.seg[CS].base + s.ip++) & kAddressMask);
 }
 
 uint16_t Cpu286::fetch16()

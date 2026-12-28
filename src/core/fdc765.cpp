@@ -1,6 +1,7 @@
 #include "fdc765.h"
 
 #include "dma8237.h"
+#include "quiet.h"
 
 #include <algorithm>
 
@@ -433,6 +434,17 @@ void Fdc765::sectorDone()
     } else {
         startSector();
     }
+}
+
+int Fdc765::quietClocks() const
+{
+    if (!(dor_ & 0x04))
+        return kQuiet;
+    int quiet = phase_ == Phase::Execute ? quietFor(delay_) : kQuiet;
+    for (const Unit &u : units_)
+        if (u.seeking)
+            quiet = std::min(quiet, quietFor(u.seekClocks));
+    return quiet;
 }
 
 void Fdc765::tick(int clocks)

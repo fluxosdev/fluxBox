@@ -37,6 +37,7 @@ void Ega::reset()
     phase_ = 0;
     column_ = line_ = rowScan_ = syncLeft_ = width_ = lines_ = 0;
     rowStart_ = startLatch_ = 0;
+    settled_ = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -110,8 +111,11 @@ void Ega::memWrite(uint32_t addr, uint8_t v)
         if (!(planes >> p & 1))
             continue;
         uint8_t &cell = vram_[at * 4 + p];
+        const uint8_t before = cell;
         if (mode == 1) {
             cell = latch_[p];
+            if (cell != before)
+                pictureChanged();
             continue;
         }
         uint8_t data = rotated;
@@ -127,6 +131,8 @@ void Ega::memWrite(uint32_t addr, uint8_t v)
         case 3: data ^= latch_[p]; break;
         }
         cell = uint8_t((data & mask) | (latch_[p] & ~mask));
+        if (cell != before)
+            pictureChanged();
     }
 }
 
@@ -171,6 +177,7 @@ uint8_t Ega::readStatus()
 
 void Ega::ioWrite(uint16_t port, uint8_t v)
 {
+    pictureChanged();
     switch (port) {
     case 0x3C0: case 0x3C1:
         if (attrData_)
@@ -209,17 +216,37 @@ void Ega::writeCrtc(uint8_t v)
 // Scanning
 // ---------------------------------------------------------------------------
 
+// What phase_ grows by during a character.
+int64_t Ega::characterCost() const { return characterDots() * (seq_[1] & 0x08 ? 2 : 1) * kSystemHz; }
+
 void Ega::tick(int clocks)
 {
     phase_ += clocks * dotClock();
-    const int64_t cost = characterDots() * (seq_[1] & 0x08 ? 2 : 1) * kSystemHz;
-    while (phase_ >= cost) {
-        phase_ -= cost;
-        if (++column_ >= horizontalTotal()) {
-            column_ = 0;
-            nextLine();
+    const int64_t cost = characterCost();
+    if (phase_ < cost)
+        return;
+    int64_t characters = phase_ / cost;
+    phase_ %= cost;
+    const int total = horizontalTotal();
+    while (characters > 0) {
+        const int left = std::max(1, total - column_);  // on this line
+        if (characters < left) {
+            column_ += int(characters);
+            return;
         }
+        characters -= left;
+        column_ = 0;
+        nextLine();
     }
+}
+
+int Ega::quietClocks() const
+{
+    if (irq_ || (crtc_[0x11] & 0x30) != 0x10)
+        return kQuiet;
+    // The interrupt comes at the start of a line. It is enough to look at every one.
+    const int64_t left = std::max(1, horizontalTotal() - column_) * characterCost() - phase_;
+    return quietFor(left / dotClock());
 }
 
 Ega::Vertical Ega::vertical() const
@@ -254,6 +281,9 @@ void Ega::nextLine()
     if (++line_ >= v.total) {
         line_ = 0;
         ++fields_;
+        settled_ = std::min(settled_ + 1, kSettled + 1);
+        if ((fields_ ^ (fields_ - 1)) & 0x18)  // the cursor or text blinks
+            settled_ = std::min(settled_, kSettled - 1);
         secondScan_ = false;
         panning_ = true;
         rowScan_ = crtc_[8] & 0x1F;
@@ -267,12 +297,16 @@ void Ega::nextLine()
         finishFrame();
     }
     active_ = line_ <= v.displayEnd && line_ < kMaxLines;
-    if (active_)
+    if (active_ && settled_ < kSettled)
         renderLine();
+    else if (active_)
+        lines_ = std::max(lines_, line_ + 1);
 }
 
-uint16_t Ega::mapAddress(uint16_t counter, int rowScan) const
+inline uint16_t Ega::mapAddress(uint16_t counter, int rowScan, bool doubleWords) const
 {
+    if (doubleWords)
+        return uint16_t(counter << 2 | counter >> 14);
     const uint8_t mode = crtc_[0x17];
     unsigned a = counter;
     if (!(mode & 0x40))  // word mode: the counter's top bit wraps round to bit 0
@@ -331,13 +365,14 @@ void Ega::renderLine()
     pan = dots == 9 ? pan >= 8 ? 0 : pan + 1 : pan & 7;
     if (eightBit)
         pan /= 2;
+    const bool wide = doubleWords();
 
     // One extra character is needed when the line is panned.
     uint8_t line[kMaxWidth + 16];
     uint8_t *out = line;
     for (int x = 0; x < count + (pan ? 1 : 0); ++x) {
         const uint16_t counter = uint16_t(rowStart_ + x);
-        const uint8_t *cell = &vram_[size_t(mapAddress(counter, rowScan_)) * 4];
+        const uint8_t *cell = &vram_[size_t(mapAddress(counter, rowScan_, wide)) * 4];
         if (!graphics) {
             const uint8_t ch = cell[0], attr = cell[1];
             const size_t glyph = size_t(fonts[attr >> 3 & 1]) + ch * 32u + unsigned(rowScan_);
@@ -354,8 +389,9 @@ void Ega::renderLine()
                 bits = 0x1FF;
             if (cursorHere && counter == cursorAt)
                 bits = 0x1FF;
-            for (int i = 0; i < dots; ++i)
-                *out++ = palette[bits & (0x100u >> i) ? fg : bg];
+            putDots(out, bits >> 1, palette[fg], palette[bg]);
+            out[8] = palette[bits & 1 ? fg : bg];
+            out += dots;
         } else if (eightBit) {  // a byte per pixel, from each plane in turn
             out = std::copy_n(cell, 4, out);
         } else if (gfx_[5] & 0x20) {  // two bits per pixel, as on the CGA
@@ -365,9 +401,11 @@ void Ega::renderLine()
                 *out++ = palette[(cell[odd] >> shift & 3) | (cell[2 + odd] >> shift & 3) << 2];
             }
         } else {
-            for (int i = 7; i >= 0; --i)
-                *out++ = palette[(cell[0] >> i & 1) | (cell[1] >> i & 1) << 1 | (cell[2] >> i & 1) << 2
-                                 | (cell[3] >> i & 1) << 3];
+            putDots(out, (dotMask(cell[0]) & eightDots(1)) | (dotMask(cell[1]) & eightDots(2))
+                             | (dotMask(cell[2]) & eightDots(4)) | (dotMask(cell[3]) & eightDots(8)));
+            for (int i = 0; i < 8; ++i)
+                out[i] = palette[out[i]];
+            out += 8;
         }
     }
     std::copy_n(line + pan, width_, row);
@@ -376,7 +414,7 @@ void Ega::renderLine()
 
 void Ega::finishFrame()
 {
-    if (width_ > 0 && lines_ > 0) {
+    if (width_ > 0 && lines_ > 0 && !frameSettled()) {
         frame_.width = width_;
         frame_.height = lines_;
         frame_.pixels.resize(size_t(width_) * size_t(lines_));
@@ -397,7 +435,7 @@ std::vector<std::vector<uint8_t>> Ega::textScreen() const
     uint16_t at = startLatch_;
     for (auto &row : out) {
         for (int x = 0; x < columns(); ++x)
-            row.push_back(vram_[size_t(mapAddress(uint16_t(at + x), 0)) * 4]);
+            row.push_back(vram_[size_t(mapAddress(uint16_t(at + x), 0, doubleWords())) * 4]);
         at = uint16_t(at + crtc_[0x13] * 2);
     }
     return out;

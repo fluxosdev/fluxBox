@@ -35,13 +35,16 @@ public:
         uint16_t limit = 0;
     };
 
-    explicit Cpu286(CpuBus &bus) : bus_(bus) { reset(); }
+    explicit Cpu286(CpuBus &bus) : bus_(bus), memory_(bus) { reset(); }
 
     void reset();
 
     // Executes one instruction (or one iteration of a REP string instruction,
     // or one interrupt entry) and returns the clock cycles it took.
     int step();
+
+    // The board calls it when CpuBus::directPage() would answer differently from before.
+    void flushMemory() { memory_.flush(); }
 
     void setWaitStates(int perMemoryCycle) { waitStates_ = perMemoryCycle; }
     void attach(Fpu *fpu) { fpu_ = fpu; }  // an 80287
@@ -184,6 +187,7 @@ private:
     int finishTiming();
 
     CpuBus &bus_;
+    DirectMemory memory_;
     Fpu *fpu_ = nullptr;
     bool heldBusy_ = false;
     int waitStates_ = 0;

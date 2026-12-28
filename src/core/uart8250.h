@@ -1,6 +1,8 @@
 // National 8250/16450 serial port, as on IBM's asynchronous adapters.
 #pragma once
 
+#include "quiet.h"
+
 #include <cstdint>
 #include <memory>
 
@@ -11,6 +13,8 @@ class SerialDevice {
 public:
     virtual ~SerialDevice() = default;
     virtual void tick(int) {}
+    // See quiet.h. If `listening`, a byte that send() would return is an event.
+    virtual int quietClocks(bool /*listening*/) const { return kQuiet; }
     virtual void receive(uint8_t) {}                 // a byte from the machine
     virtual bool send(uint8_t &) { return false; }   // the next byte to it, if any
     virtual void setLines(bool, bool) {}             // DTR, RTS
@@ -26,6 +30,7 @@ public:
     uint8_t read(int reg);  // 0-7
     void write(int reg, uint8_t v);
     void tick(int clocks);
+    int quietClocks() const;  // see quiet.h
     bool irq() const;
 
 private:

@@ -162,4 +162,14 @@ void Uart8250::tick(int clocks)
     }
 }
 
+int Uart8250::quietClocks() const
+{
+    int quiet = device_ ? device_->quietClocks(receiving_ <= 0) : kQuiet;
+    if (!(lsr_ & ShiftEmpty))
+        quiet = std::min(quiet, quietFor(sending_));
+    if (receiving_ > 0)
+        quiet = std::min(quiet, quietFor(receiving_));
+    return quiet;
+}
+
 } // namespace fb

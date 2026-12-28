@@ -18,6 +18,7 @@ public:
 
     void reset() override;
     void tick(int cpuClocks) override;
+    int quietClocks() const override;
 
     bool decodesMemory(uint32_t addr) const override;
     uint8_t memRead(uint32_t addr) override;
@@ -46,7 +47,7 @@ protected:
     virtual bool blanked() const { return !(attrIndex_ & 0x20); }  // the CPU owns the palette
     virtual bool cursorLine() const;
     virtual int fontOffset(bool second) const { return (second ? seq_[3] >> 2 & 3 : seq_[3] & 3) * 0x4000; }
-    virtual uint16_t mapAddress(uint16_t counter, int rowScan) const;
+    virtual bool doubleWords() const { return false; }  // four bytes to an address
     // What the monitor shows for a palette register's six lines.
     virtual uint8_t monitorColour(uint8_t palette) const;
     virtual bool eightBitPixels() const { return false; }
@@ -55,6 +56,11 @@ protected:
     virtual void lineDrawn() {}
     virtual void finishFrame();
 
+    // Has to be called when anything that the picture depends on changes.
+    void pictureChanged() { settled_ = 0; }
+    bool frameSettled() const { return settled_ > kSettled; }
+
+    uint16_t mapAddress(uint16_t counter, int rowScan, bool doubleWords) const;
     uint32_t windowOffset(uint32_t addr) const;
     // Which planes a processor access reaches, and where in them.
     virtual uint32_t readPlane(uint32_t at, int &plane) const;
@@ -64,6 +70,7 @@ protected:
     void nextLine();
     void renderLine();
     int characterDots() const { return seq_[1] & 1 ? 8 : 9; }
+    int64_t characterCost() const;
     int columns() const { return crtc_[1] + 1; }
 
     std::vector<uint8_t> vram_;  // four planes, interleaved by byte
@@ -89,6 +96,10 @@ protected:
     bool panning_ = true;    // off below a split screen, if the VGA is told so
     int syncLeft_ = 0;       // lines of vertical sync still to go
     unsigned fields_ = 0;
+    // The fields since the last change. From the third on, all lines are what is in
+    // the raster already, and one field later the frame is, too.
+    static constexpr int kSettled = 3;
+    int settled_ = 0;
 
     static constexpr int kMaxWidth = 1024, kMaxLines = 1024;
     std::vector<uint8_t> raster_;

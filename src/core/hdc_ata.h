@@ -4,6 +4,7 @@
 #pragma once
 
 #include "disk_image.h"
+#include "quiet.h"
 
 #include <array>
 #include <cstdint>
@@ -20,6 +21,7 @@ public:
     const DiskImage *image(int drive) const { return drive_[size_t(drive)].image.get(); }
 
     void tick(int clocks);
+    int quietClocks() const { return delay_ > 0 ? quietFor(delay_) : kQuiet; }  // see quiet.h
     bool irq() const { return irq_ && !(control_ & 0x02); }
 
     uint8_t read(int reg);              // 1F1h-1F7h

@@ -16,6 +16,7 @@ public:
     void move(int dx, int dy, int buttons);
 
     void tick(int clocks) override;
+    int quietClocks(bool listening) const override;
     bool send(uint8_t &v) override;
     void setLines(bool dtr, bool rts) override;
     uint8_t lines() const override { return powered_ ? 0x30 : 0; }

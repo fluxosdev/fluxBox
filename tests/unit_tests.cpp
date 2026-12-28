@@ -6,9 +6,12 @@
 #include "core/cpu386.h"
 #include "core/cpu8088.h"
 #include "core/disk_image.h"
+#include "core/dma8237.h"
 #include "core/ega.h"
 #include "core/hdc_ata.h"
+#include "core/hdc_xebec.h"
 #include "core/kbc8042.h"
+#include "core/machine.h"
 #include "core/pic8259.h"
 #include "core/pit8253.h"
 #include "core/roms.h"
@@ -30,7 +33,10 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <initializer_list>
+#include <memory>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -124,6 +130,217 @@ void testPit()
     pit.tick();
     CHECK((pit.read(0) & 0x3F) == 0x34);
     CHECK((pit.read(0) | pit.read(0) << 8) == 0x1234);
+}
+
+// Counting many clocks at once has to give what counting them one by one does.
+void testPitSkip()
+{
+    std::mt19937 random(8253);
+    int different = 0, skipped = 0;
+    for (int program = 0; program < 3000; ++program) {
+        fb::Pit8253 one, many;
+        auto both = [&](auto &&action) { action(one); action(many); };
+        for (int step = 0; step < 12; ++step) {
+            const int channel = int(random() % 3);
+            if (random() % 3) {
+                const unsigned mode = random() % 6, bcd = random() % 8 == 0;
+                const unsigned count = random() % 2 ? random() % 20 : random() % 65536;
+                both([&](fb::Pit8253 &p) {
+                    p.write(3, uint8_t(channel << 6 | 0x30 | mode << 1 | bcd));
+                    p.write(channel, uint8_t(count));
+                    p.write(channel, uint8_t(count >> 8));
+                });
+            } else {
+                const bool level = random() % 2;
+                both([&](fb::Pit8253 &p) { p.setGate(channel, level); });
+            }
+            for (int left = int(random() % 3000); left > 0;) {
+                const int n = std::min(left, many.quietTicks());
+                const std::array<bool, 3> before{many.out(0), many.out(1), many.out(2)};
+                many.skip(n);
+                for (int i = 0; i < n; ++i) {
+                    one.tick();
+                    different += std::array<bool, 3>{one.out(0), one.out(1), one.out(2)} != before;
+                }
+                skipped += n;
+                left -= n;
+                if (left-- > 0)
+                    both([](fb::Pit8253 &p) { p.tick(); });
+            }
+            for (int c = 0; c < 3; ++c) {
+                both([&](fb::Pit8253 &p) { p.write(3, uint8_t(c << 6)); });
+                const int a = one.read(c) | one.read(c) << 8, b = many.read(c) | many.read(c) << 8;
+                different += a != b || one.out(c) != many.out(c);
+            }
+        }
+    }
+    CHECK(different == 0);
+    CHECK(skipped > 1000000);
+}
+
+// Ticks one of two equal devices all the time, and the other one like the machine does:
+// only when quietClocks() says that it matters. Interrupts have to come at the same time.
+template <typename Device> void tickBoth(Device &always, Device &late, int64_t clocks, int piece)
+{
+    int owed = 0, quiet = 0, different = 0;
+    for (; clocks > 0; clocks -= piece) {
+        always.tick(piece);
+        if (owed + piece < quiet) {
+            owed += piece;
+        } else {
+            if (owed)
+                late.tick(owed);
+            late.tick(piece);
+            owed = 0;
+            quiet = late.quietClocks();
+        }
+        different += always.irq() != late.irq();
+    }
+    if (owed)
+        late.tick(owed);
+    CHECK(different == 0);
+}
+
+void testQuietClocks(const QDir &dir)
+{
+    // The PC/XT's fixed disk adapter, reading two sectors by DMA.
+    std::string error;
+    const auto file = toPath(dir.filePath("xebec.img"));
+    CHECK(fb::DiskImage::create(file, {306, 4, 17}, error));
+    struct Xt {
+        std::vector<uint8_t> memory = std::vector<uint8_t>(0x10000, 0xEE);
+        fb::Dma8237 dma;
+        fb::HdcXebec disk{dma};
+    } xt[2];
+    for (Xt &x : xt) {
+        x.dma.connect([&x](uint32_t a) { return x.memory[a & 0xFFFF]; },
+                      [&x](uint32_t a, uint8_t v) { x.memory[a & 0xFFFF] = v; });
+        x.dma.reset();
+        x.disk.reset();
+        x.disk.attach(0, fb::DiskImage::openHardDisk(file, {306, 4, 17}, error));
+        x.dma.write(0x0B, 0x47);  // channel 3, single transfers to memory at 1000h
+        for (int v : {0x00, 0x10})
+            x.dma.write(6, uint8_t(v));
+        for (int v : {0xFF, 0x03})
+            x.dma.write(7, uint8_t(v));
+        x.dma.write(0x0A, 3);
+        x.disk.write(2, 0);
+        x.disk.write(3, 3);
+        for (int v : {0x08, 0x01, 0x05, 0x10, 0x02, 0x00})  // head 1, sector 5, cylinder 16
+            x.disk.write(0, uint8_t(v));
+    }
+    for (int piece : {1, 7, 100})
+        tickBoth(xt[0].disk, xt[1].disk, 400000, piece);
+    CHECK(xt[0].disk.irq());
+    CHECK(xt[0].memory == xt[1].memory && xt[0].memory[0x1000] == 0 && xt[0].memory[0x13FF] == 0
+          && xt[0].memory[0x1400] == 0xEE);
+    CHECK(xt[0].dma.takeStolenClocks() == xt[1].dma.takeStolenClocks());
+
+    // The keyboard controller: a self-test, then the keyboard's reset and keys.
+    fb::Kbc8042 kbc[2];
+    for (int step = 0; step < 6; ++step) {
+        for (fb::Kbc8042 &k : kbc) {
+            if (step == 0) k.reset();
+            if (step == 0) k.writeCommand(0xAA);
+            if (step == 1) k.writeCommand(0x60);
+            if (step == 2) k.writeData(0x45);
+            if (step == 3) k.writeData(0xFF);
+            if (step == 4) k.keyEvent(0x1E, true);
+            if (step == 4) k.keyEvent(0x1E, false);
+        }
+        tickBoth(kbc[0], kbc[1], 1600000, 13);
+        CHECK(kbc[0].readStatus() == kbc[1].readStatus() && kbc[0].readData() == kbc[1].readData());
+    }
+
+    // The clock's periodic and update interrupts.
+    fb::CmosRtc rtc[2];
+    for (fb::CmosRtc &r : rtc) {
+        r.setTime(1990, 1, 1, 2, 12, 0, 0);
+        for (auto [reg, v] : {std::pair{0x0A, 0x26}, std::pair{0x0B, 0x52}}) {
+            r.select(uint8_t(reg));
+            r.write(uint8_t(v));
+        }
+    }
+    for (int i = 0; i < 300; ++i) {
+        tickBoth(rtc[0], rtc[1], 31000, 11);
+        for (int reg : {0x00, 0x0C}) {
+            rtc[0].select(uint8_t(reg));
+            rtc[1].select(uint8_t(reg));
+            const bool same = rtc[0].read() == rtc[1].read();
+            CHECK(same);
+        }
+    }
+
+    // A serial mouse, which identifies itself and then moves.
+    fb::Uart8250 uart[2];
+    fb::SerialMouse *mouse[2];
+    for (int i = 0; i < 2; ++i) {
+        auto m = std::make_unique<fb::SerialMouse>();
+        mouse[i] = m.get();
+        uart[i].attach(std::move(m));
+        uart[i].reset();
+        uart[i].write(3, 0x80);
+        uart[i].write(0, 96);
+        uart[i].write(3, 0x02);
+        uart[i].write(1, 0x03);
+        uart[i].write(4, 0x0B);
+    }
+    int received = 0;
+    for (int i = 0; i < 40; ++i) {
+        tickBoth(uart[0], uart[1], 20000, 9);
+        if (i % 8 == 4)
+            for (fb::SerialMouse *m : mouse)
+                m->move(i, -i, i >> 3 & 3);
+        const int status = uart[0].read(5);
+        received += status & 1;
+        CHECK(status == uart[1].read(5) && uart[0].read(2) == uart[1].read(2));
+        CHECK(uart[0].read(0) == uart[1].read(0));
+    }
+    CHECK(received > 3);
+}
+
+// A machine brings its devices up to date when something happens in them. That is no
+// different from doing it after every instruction, which is what run(1) amounts to.
+void testScheduling()
+{
+    fb::RomLibrary library;
+    library.scan(FLUXBOX_SEABIOS_DIR);
+    fb::MachineConfig c;
+    c.machine = fb::MachineType::Generic386;
+    c.bios = fb::BiosVersion::SeaBios;
+    c.ramKb = 1024;
+    c.video = fb::VideoType::Vga;
+    c.serial[0].type = fb::SerialType::Mouse;
+    std::unique_ptr<fb::Machine> often, rarely;
+    std::time_t started;
+    do {  // both have to start in the same second of the host's clock
+        started = std::time(nullptr);
+        often = std::make_unique<fb::Machine>(c, fb::selectRoms(library, c));
+        rarely = std::make_unique<fb::Machine>(c, fb::selectRoms(library, c));
+    } while (std::time(nullptr) != started);
+
+    int different = 0, idle = 0;
+    for (int i = 0; i < 300 && !different; ++i) {
+        rarely->run(fb::Machine::kClockHz / 100);
+        while (often->clock() < rarely->clock())
+            often->run(1);
+        different += often->clock() != rarely->clock() || often->codeSegment() != rarely->codeSegment()
+                     || often->instructionPointer() != rarely->instructionPointer();
+        different += often->takeAudio() != rarely->takeAudio();
+        different += often->video().frameCount() != rarely->video().frameCount();
+        different += often->video().frame().rgb != rarely->video().frame().rgb;
+        if (i % 20 == 0)
+            for (uint32_t a = 0; a < 0x100000; ++a)
+                different += often->peek(a) != rarely->peek(a);
+        if (i % 50 == 0)
+            for (fb::Machine *m : {often.get(), rarely.get()}) {
+                m->key(0x1E, i % 100 == 0);
+                m->moveMouse(3, 4, 0);
+            }
+        idle += rarely->video().frameCount() > 100;
+    }
+    CHECK(different == 0);
+    CHECK(idle > 0);
 }
 
 fb::Fpu::Reg fpuRun(fb::Fpu &fpu, std::initializer_list<unsigned> opcodes)
@@ -653,6 +870,16 @@ void testVga()
         CHECK(frame.rgb[320] == 0xFF8204 && frame.rgb[640] == 0 && frame.rgb.back() == 0x00FF00);
     }
 
+    // A picture that has not changed for long is not drawn again; a changed one is.
+    vga.memWrite(0xA0001, 0xC8);
+    vga.tick(4772727 / 20);
+    CHECK(vga.frame().rgb.size() == 320 * 400 && vga.frame().rgb[1] == 0xFF8204);
+    vga.ioWrite(0x3C8, 0xC9);
+    for (uint8_t v : {0x00, 0x00, 0x3F})
+        vga.ioWrite(0x3C9, v);
+    vga.tick(4772727 / 20);
+    CHECK(vga.frame().rgb.size() == 320 * 400 && vga.frame().rgb.back() == 0x0000FF);
+
     // "Mode X": without chain 4 every address holds a pixel in each plane.
     set(0x3C4, 4, 0x06);
     set(0x3C4, 2, 0x04);
@@ -1031,6 +1258,9 @@ int main(int argc, char **argv)
     const QDir dir(temporary.path());
     testPic();
     testPit();
+    testPitSkip();
+    testQuietClocks(dir);
+    testScheduling();
     testClock();
     testFpu();
     testFpu387();

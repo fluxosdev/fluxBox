@@ -1,5 +1,7 @@
 #include "kbc8042.h"
 
+#include "quiet.h"
+
 #include <algorithm>
 
 namespace fb {
@@ -212,6 +214,15 @@ void Kbc8042::tick(int clocks)
     outputFull_ = true;
     cableDelay_ = item.code == Ack && !replies_.empty() && replies_.front().code == SelfTestPassed ? kSelfTestClocks
                                                                                                     : kClocksPerByte;
+}
+
+int Kbc8042::quietClocks() const
+{
+    if (responseDelay_ > 0)  // stays at 1 until the last byte has been collected
+        return outputFull_ && responseDelay_ == 1 ? kQuiet : quietFor(responseDelay_);
+    if (cableDelay_ > 0)
+        return quietFor(cableDelay_);
+    return outputFull_ || (commandByte_ & 0x10) || (replies_.empty() && keys_.empty()) ? kQuiet : 0;
 }
 
 } // namespace fb

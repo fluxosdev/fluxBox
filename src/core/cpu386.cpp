@@ -60,6 +60,12 @@ bool Cpu386::enableRecompiler()
 
 int Cpu386::run(int clocks) { return recompiler_ ? recompiler_->run(clocks) : step(); }
 
+void Cpu386::idled(int64_t clocks)
+{
+    if (recompiler_)
+        recompiler_->idled(clocks);
+}
+
 void Cpu386::memoryWritten(const uint8_t *page, uint32_t offset)
 {
     if (recompiler_)

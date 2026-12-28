@@ -27,6 +27,14 @@ void SerialMouse::tick(int clocks)
     }
 }
 
+int SerialMouse::quietClocks(bool listening) const
+{
+    if (identifyDelay_ > 0)
+        return quietFor(identifyDelay_);
+    const bool ready = powered_ && (!queue_.empty() || dx_ || dy_ || buttons_ != sentButtons_);
+    return listening && ready ? 0 : kQuiet;
+}
+
 void SerialMouse::move(int dx, int dy, int buttons)
 {
     buttons_ = buttons & 3;

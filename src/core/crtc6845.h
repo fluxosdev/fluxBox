@@ -1,6 +1,7 @@
 // Motorola MC6845 CRT controller, stepped one character clock at a time.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 
@@ -15,6 +16,15 @@ public:
     void write(uint8_t v);
 
     void tick();  // advance to the next character
+    // For how many characters tick() would only move along the line, without any
+    // other change than address(), and that many calls at once.
+    int quietCharacters() const
+    {
+        if (hsyncLeft_ > 0)
+            return 0;
+        return std::min({uint8_t(reg_[0] - hcc_), uint8_t(reg_[1] - hcc_ - 1), uint8_t(reg_[2] - hcc_ - 1)});
+    }
+    void skip(int characters) { hcc_ = uint8_t(hcc_ + characters); }
 
     // Outputs for the current character.
     uint16_t address() const { return uint16_t((rowStart_ + hcc_) & 0x3FFF); }

@@ -26,46 +26,77 @@ void CrtcCard::reset()
     std::fill(raster_.begin(), raster_.end(), uint8_t(0));
     beamX_ = beamY_ = 0;
     lastHsync_ = lastVsync_ = false;
+    settled_ = 0;
 }
 
-void CrtcCard::tick(int cpuClocks)
+template <typename Card> void CrtcCard::scan(Card &card, int cpuClocks)
 {
     phase_ += cpuClocks * dotClock_;
-    int64_t charCost = characterDots() * kCpuHz;
+    const int n = card.characterDots();
+    const int64_t charCost = n * kCpuHz;
     uint8_t dots[16];
+    bool skipped = false;
     while (phase_ >= charCost) {
+        if (settled_ >= kSettled) {
+            const int quiet = crtc_.quietCharacters();
+            if (quiet > 0) {
+                const int count = int(std::min<int64_t>(phase_ / charCost, quiet));
+                phase_ -= count * charCost;
+                crtc_.skip(count);
+                beamX_ += std::min(count, (kMaxWidth - beamX_) / n) * n;
+                skipped = true;
+                continue;
+            }
+        }
         phase_ -= charCost;
         crtc_.tick();
 
         const bool hsync = crtc_.hsync(), vsync = crtc_.vsync();
         if (vsync && !lastVsync_)
-            finishFrame();
+            finishFrame(true);
+        if ((crtc_.fieldCount() ^ blinkField_) & 0x18) {  // the cursor or text blinks
+            blinkField_ = crtc_.fieldCount();
+            settled_ = std::min(settled_, kSettled - 2);
+        }
         if (hsync && !lastHsync_) {
-            if (beamX_ < kMaxWidth)
+            if (beamX_ < kMaxWidth && settled_ < kSettled)
                 std::fill_n(&raster_[size_t(beamY_) * kMaxWidth + size_t(beamX_)],
                             kMaxWidth - beamX_, uint8_t(0));
             beamX_ = 0;
             if (++beamY_ >= kMaxLines)
-                finishFrame();  // no vertical sync: free-running monitor
+                finishFrame(false);  // no vertical sync: free-running monitor
         }
         lastHsync_ = hsync;
         lastVsync_ = vsync;
 
-        const int n = renderCharacter(dots);
-        lastDot_ = dots[0];
-        if (beamX_ + n <= kMaxWidth) {
-            std::copy_n(dots, n, &raster_[size_t(beamY_) * kMaxWidth + size_t(beamX_)]);
-            beamX_ += n;
+        const bool room = beamX_ + n <= kMaxWidth;
+        if (settled_ < kSettled) {
+            uint8_t *const out = room ? &raster_[size_t(beamY_) * kMaxWidth + size_t(beamX_)] : dots;
+            card.renderCharacter(out);
+            lastDot_ = out[0];
+            skipped = false;
+        } else {
+            skipped = true;
         }
-        charCost = characterDots() * kCpuHz;
+        if (room)
+            beamX_ += n;
+    }
+    if (skipped) {
+        card.renderCharacter(dots);
+        lastDot_ = dots[0];
     }
 }
 
-void CrtcCard::finishFrame()
+void Mda::tick(int cpuClocks) { scan(*this, cpuClocks); }
+void Cga::tick(int cpuClocks) { scan(*this, cpuClocks); }
+
+void CrtcCard::finishFrame(bool vsync)
 {
-    for (int y = 0; y < window_.height; ++y)
-        std::copy_n(&raster_[size_t(y + window_.y) * kMaxWidth + size_t(window_.x)], window_.width,
-                    &frame_.pixels[size_t(y) * size_t(window_.width)]);
+    if (settled_ < kSettled)
+        for (int y = 0; y < window_.height; ++y)
+            std::copy_n(&raster_[size_t(y + window_.y) * kMaxWidth + size_t(window_.x)], window_.width,
+                        &frame_.pixels[size_t(y) * size_t(window_.width)]);
+    settled_ = vsync ? std::min(settled_ + 1, kSettled) : 0;
     beamY_ = 0;
     ++frameCount_;
 }
@@ -109,6 +140,7 @@ uint8_t Mda::ioRead(uint16_t port)
 
 void Mda::ioWrite(uint16_t port, uint8_t v)
 {
+    pictureChanged();
     if (port < 0x3B8) {
         if (!(port & 1)) {
             crtcIndex_ = v & 0x1F;
@@ -129,11 +161,13 @@ void Mda::ioWrite(uint16_t port, uint8_t v)
     }
 }
 
-int Mda::renderCharacter(uint8_t *out)
+inline void Mda::renderCharacter(uint8_t *out)
 {
-    std::fill_n(out, 9, uint8_t(0));
-    if (!crtc_.displayEnable() || !(mode_ & 0x08))
-        return 9;
+    if (!crtc_.displayEnable() || !(mode_ & 0x08)) {
+        putDots(out, 0);
+        out[8] = 0;
+        return;
+    }
 
     const uint32_t addr = uint32_t(crtc_.address()) * 2;
     const uint8_t ch = vram_[addr & 0xFFF];
@@ -167,9 +201,8 @@ int Mda::renderCharacter(uint8_t *out)
         if (!fg && !bg)
             fg = 1;
     }
-    for (int i = 0; i < 9; ++i)
-        out[i] = bits & (0x100u >> i) ? fg : bg;
-    return 9;
+    putDots(out, bits >> 1, fg, bg);
+    out[8] = bits & 1 ? fg : bg;
 }
 
 std::vector<std::vector<uint8_t>> Mda::textScreen() const
@@ -203,6 +236,7 @@ uint8_t Cga::ioRead(uint16_t port)
 
 void Cga::ioWrite(uint16_t port, uint8_t v)
 {
+    pictureChanged();
     if (port < 0x3D8) {
         if (!(port & 1)) {
             crtcIndex_ = v & 0x1F;
@@ -221,19 +255,24 @@ void Cga::ioWrite(uint16_t port, uint8_t v)
     }
 }
 
-int Cga::renderCharacter(uint8_t *out)
+inline void Cga::renderCharacter(uint8_t *out)
 {
     const int dots = characterDots();
     const bool graphics = mode_ & 0x02, hires = mode_ & 0x10;
+    auto fill = [out, dots](uint8_t colour) {
+        putDots(out, eightDots(colour));
+        if (dots == 16)
+            putDots(out + 8, eightDots(colour));
+    };
 
     if (!crtc_.displayEnable()) {
         const bool blank = crtc_.hsync() || crtc_.vsync() || (graphics && hires);
-        std::fill_n(out, dots, uint8_t(blank ? 0 : color_ & 0x0F));
-        return dots;
+        fill(blank ? 0 : color_ & 0x0F);
+        return;
     }
     if (!(mode_ & 0x08)) {
-        std::fill_n(out, dots, uint8_t(0));
-        return dots;
+        fill(0);
+        return;
     }
 
     const uint32_t base = uint32_t(crtc_.address()) * 2;
@@ -251,19 +290,23 @@ int Cga::renderCharacter(uint8_t *out)
         }
         if (crtc_.cursor() && (crtc_.fieldCount() & 0x08))
             bits = 0xFF;
-        const int shift = dots == 8 ? 0 : 1;
-        for (int i = 0; i < dots; ++i)
-            out[i] = bits & (0x80u >> (i >> shift)) ? fg : bg;
-        return dots;
+        if (dots == 8) {
+            putDots(out, bits, fg, bg);
+            return;
+        }
+        for (int i = 0; i < 16; ++i)
+            out[i] = bits & (0x80u >> (i >> 1)) ? fg : bg;
+        return;
     }
 
     const uint32_t addr = (base & 0x1FFF) | (line & 1 ? 0x2000u : 0u);
     const unsigned bits = unsigned(vram_[addr] << 8 | vram_[addr | 1]);
     if (hires) {
         const uint8_t fg = color_ & 0x0F;
-        for (int i = 0; i < dots; ++i)
-            out[i] = bits & (0x8000u >> i) ? fg : 0;
-        return dots;
+        putDots(out, bits >> 8, fg, 0);
+        if (dots == 16)
+            putDots(out + 8, bits, fg, 0);
+        return;
     }
     // Colours 1-3: green/red/brown, cyan/magenta/white, or (with the B/W bit
     // on an RGB monitor) cyan/red/white; bit 4 selects the bright versions.
@@ -274,7 +317,6 @@ int Cga::renderCharacter(uint8_t *out)
         const unsigned px = (bits >> (14 - (i & ~1))) & 3;
         out[i] = px ? uint8_t(palette[px] | bright) : uint8_t(color_ & 0x0F);
     }
-    return dots;
 }
 
 std::vector<std::vector<uint8_t>> Cga::textScreen() const

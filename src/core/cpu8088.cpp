@@ -25,6 +25,7 @@ void Cpu8088::reset()
     ip = 0;
     flags_ = AlwaysSet;
     halted_ = nmi_ = inhibitInterrupts_ = intrSampledEarly_ = inRep_ = waiting_ = false;
+    memory_.flush();
     queue_ = 0;
 }
 
@@ -35,7 +36,7 @@ void Cpu8088::reset()
 uint8_t Cpu8088::read8(uint16_t seg, uint16_t off)
 {
     ++busBytes_;
-    return bus_.memRead(linear(seg, off));
+    return memory_.read(linear(seg, off));
 }
 
 // The 8088 has an 8-bit bus, so every word access costs one extra 4-clock bus
@@ -50,7 +51,7 @@ uint16_t Cpu8088::read16(uint16_t seg, uint16_t off)
 void Cpu8088::write8(uint16_t seg, uint16_t off, uint8_t v)
 {
     ++busBytes_;
-    bus_.memWrite(linear(seg, off), v);
+    memory_.write(linear(seg, off), v);
 }
 
 void Cpu8088::write16(uint16_t seg, uint16_t off, uint16_t v)
@@ -79,7 +80,7 @@ void Cpu8088::out8(uint16_t port, uint8_t v)
 uint8_t Cpu8088::fetch8()
 {
     ++codeBytes_;
-    return bus_.memRead(linear(sregs[CS], ip++));
+    return memory_.read(linear(sregs[CS], ip++));
 }
 
 uint16_t Cpu8088::fetch16()

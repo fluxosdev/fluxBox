@@ -1,6 +1,8 @@
 // Intel 8253 programmable interval timer, and the AT's 8254.
 #pragma once
 
+#include "quiet.h"
+
 #include <cstdint>
 
 namespace fb {
@@ -11,6 +13,13 @@ public:
     void reset(bool readBack = false) { *this = Pit8253(); readBack_ = readBack; }
 
     void tick();  // one 1.193182 MHz clock on all three counters
+    // For how many clocks tick() would only count, without changing the output.
+    int quietTicks(int channel) const { return ch_[channel].quietTicks(); }
+    int quietTicks() const { return std::min({quietTicks(0), quietTicks(1), quietTicks(2)}); }
+    // The same, but the output may fall. A rate generator does that just before it rises.
+    int ticksBeforeRise(int channel) const { return ch_[channel].ticksBeforeRise(); }
+    // As much as this many calls of tick(), but not more than quietTicks().
+    void skip(int ticks);
     void setGate(int channel, bool level);
     bool out(int channel) const { return ch_[channel].out; }
 
@@ -39,6 +48,9 @@ private:
         bool statusLatched = false;
 
         void tick();
+        bool counting() const;
+        int quietTicks() const;
+        int ticksBeforeRise() const;
         void decrement();
         uint8_t read();
         void write(uint8_t v);

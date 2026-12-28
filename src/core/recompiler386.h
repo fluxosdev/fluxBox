@@ -56,6 +56,7 @@ public:
     Recompiler386 &operator=(const Recompiler386 &) = delete;
 
     int run(int budget);
+    void idled(int64_t clocks) { now_ += clocks; }  // that run() was not called for
 
     void flush();     // forgets all translations
     void unmapped();  // the translation cache was emptied

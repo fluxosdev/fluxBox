@@ -98,6 +98,32 @@ void Pit8253::Channel::tick()
     }
 }
 
+// False if tick() does nothing at all.
+bool Pit8253::Channel::counting() const
+{
+    return programmed && (load || (running && (gate || mode == 1 || mode == 5)));
+}
+
+int Pit8253::Channel::quietTicks() const
+{
+    if (!counting())
+        return kQuiet;
+    if (load || bcd)
+        return 0;
+    switch (mode) {
+    case 0:
+    case 1: return out ? kQuiet : uint16_t(counter - 1);  // a counter of 0 stands for 65536
+    case 2: return counter == 1 ? 0 : uint16_t(counter - 2);
+    case 3: return counter & 1 ? 0 : (counter ? counter : 0x10000) / 2 - 1;
+    default: return !out ? 0 : strobed ? kQuiet : uint16_t(counter - 1);
+    }
+}
+
+int Pit8253::Channel::ticksBeforeRise() const
+{
+    return mode == 2 && counting() && !load && !bcd ? uint16_t(counter - 1) : quietTicks();
+}
+
 void Pit8253::Channel::setGate(bool level)
 {
     const bool rising = level && !gate;
@@ -211,6 +237,13 @@ void Pit8253::tick()
 {
     for (Channel &c : ch_)
         c.tick();
+}
+
+void Pit8253::skip(int ticks)
+{
+    for (Channel &c : ch_)
+        if (c.counting())
+            c.counter = uint16_t(c.counter - (c.mode == 3 ? 2 * ticks : ticks));
 }
 
 void Pit8253::setGate(int channel, bool level)

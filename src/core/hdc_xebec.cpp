@@ -1,6 +1,7 @@
 #include "hdc_xebec.h"
 
 #include "dma8237.h"
+#include "quiet.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -303,6 +304,12 @@ void HdcXebec::dataOutDone()
         }
     }
     complete(NoError);
+}
+
+int HdcXebec::quietClocks() const
+{
+    const bool working = phase_ == Phase::Busy || phase_ == Phase::DataIn || phase_ == Phase::DataOut;
+    return working ? quietFor(delay_) : kQuiet;
 }
 
 void HdcXebec::tick(int clocks)

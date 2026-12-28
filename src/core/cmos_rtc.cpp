@@ -1,5 +1,7 @@
 #include "cmos_rtc.h"
 
+#include "quiet.h"
+
 namespace fb {
 
 namespace {
@@ -141,13 +143,26 @@ void CmosRtc::advanceSecond()
     year_ = (year_ + 1) % 100;
 }
 
+// Between periodic interrupts; 0 if there are none.
+int64_t CmosRtc::periodicClocks() const
+{
+    const int rate = memory_[A] & 0x0F;
+    return rate ? (kClockHz << (rate < 3 ? rate + 6 : rate - 1)) / 32768 : 0;
+}
+
+int CmosRtc::quietClocks() const
+{
+    if ((memory_[A] & 0x60) == 0x60)
+        return kQuiet;
+    const int64_t period = periodicClocks(), second = kClockHz - secondPhase_;
+    return quietFor(period ? std::min(period - periodicPhase_, second) : second);
+}
+
 void CmosRtc::tick(int clocks)
 {
     if ((memory_[A] & 0x60) == 0x60)
         return;  // divider held in reset
-    if (const int rate = memory_[A] & 0x0F) {
-        const int shift = rate < 3 ? rate + 6 : rate - 1;
-        const int64_t period = (kClockHz << shift) / 32768;
+    if (const int64_t period = periodicClocks()) {
         periodicPhase_ += clocks;
         while (periodicPhase_ >= period) {
             periodicPhase_ -= period;

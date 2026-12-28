@@ -1,5 +1,7 @@
 #include "keyboard.h"
 
+#include "quiet.h"
+
 #include <algorithm>
 
 namespace fb {
@@ -51,6 +53,15 @@ void Keyboard::tick(int clocks)
     queue_.pop_front();
     full_ = true;
     delay_ = kClocksPerByte;
+}
+
+int Keyboard::quietClocks() const
+{
+    if (!clockEnable_)
+        return kQuiet;
+    if (delay_ > 0)
+        return quietFor(delay_);
+    return full_ || clear_ || queue_.empty() ? kQuiet : 0;
 }
 
 } // namespace fb

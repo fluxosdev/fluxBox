@@ -15,6 +15,7 @@ public:
     // Port B lines: clockEnable is PB6, clear is PB7.
     void setControl(bool clockEnable, bool clear);
     void tick(int clocks);
+    int quietClocks() const;  // see quiet.h
 
     uint8_t data() const { return shift_; }
     bool irq() const { return full_; }

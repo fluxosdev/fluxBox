@@ -45,6 +45,10 @@ add_library(fluxbox-core STATIC
     src/core/video.cpp
 )
 target_include_directories(fluxbox-core PUBLIC src)
+if(NOT MSVC)
+    # Without any optimization the 286 and 386 run slower than the real ones.
+    target_compile_options(fluxbox-core PRIVATE $<$<CONFIG:Debug>:-Og>)
+endif()
 
 find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
 find_package(Qt6 QUIET OPTIONAL_COMPONENTS Multimedia)

@@ -412,7 +412,8 @@ void Machine::reset()
     ppiControl_ = 0x9B;
     pitPhase_ = waitStates_ = 0;
     cpuPhase_ = 0;
-    timer1Out_ = refreshToggle_ = false;
+    timer0Out_ = timer1Out_ = refreshToggle_ = false;
+    owed_ = videoSeen_ = quiet_ = 0;
     pit_.setGate(2, false);
 }
 
@@ -460,35 +461,59 @@ uint16_t Machine::codeSegment() const
 void Machine::run(int64_t clocks)
 {
     const int64_t end = clock_ + clocks;
+    quiet_ = 0;  // there may be new input
     while (clock_ < end) {
-        int elapsed;
+        const bool idle = halted();
+        int elapsed, ran;
         if (at_) {
-            const int ran = recompiling_ ? cpu386_.run(batch_) : i386_ ? cpu386_.step() : cpu286_.step();
+            ran = recompiling_ ? cpu386_.run(batch_) : i386_ ? cpu386_.step() : cpu286_.step();
             const int waits = std::exchange(waitStates_, 0), cpuClocks = ran + waits;
             if (fpu_)
                 updateFpu(recompiling_ ? waits : cpuClocks);  // the recompiler has ticked it already
             cpuPhase_ += int64_t(cpuClocks) * kClockHz;
-            elapsed = int(cpuPhase_ / cpuHz_);
-            cpuPhase_ -= int64_t(elapsed) * cpuHz_;
+            elapsed = 0;
+            if (cpuPhase_ >= cpuHz_) {
+                if (cpuPhase_ < 2 * int64_t(cpuHz_)) {  // no need for a slow division
+                    elapsed = 1;
+                    cpuPhase_ -= cpuHz_;
+                } else {
+                    elapsed = int(cpuPhase_ / cpuHz_);
+                    cpuPhase_ -= int64_t(elapsed) * cpuHz_;
+                }
+            }
             elapsed += dma_.takeStolenClocks();
             // Software leaves protected mode by resetting the processor, either
             // through the keyboard controller or by making it shut down.
-            if (kbc_.takeCpuReset() || (i386_ ? cpu386_.isShutdown() : cpu286_.isShutdown()))
+            if ((quiet_ == 0 && kbc_.takeCpuReset()) || (i386_ ? cpu386_.isShutdown() : cpu286_.isShutdown()))
                 resetProcessor();
-            if (i386_ && a20() != gateOpen_) {
+            if (quiet_ == 0 && a20() != gateOpen_) {  // after a port access
                 gateOpen_ = !gateOpen_;
+                cpu286_.flushMemory();
                 cpu386_.flushTlb();
             }
             if (elapsed == 0)
                 continue;
         } else {
-            elapsed = cpu_.step() + std::exchange(waitStates_, 0) + dma_.takeStolenClocks();
+            ran = cpu_.step();
+            elapsed = ran + std::exchange(waitStates_, 0) + dma_.takeStolenClocks();
             if (fpu_)
                 updateFpu(elapsed);
         }
         clock_ += elapsed;
-        tickDevices(elapsed);
+        if (owed_ + elapsed < quiet_) {
+            owed_ += elapsed;
+            // Without a device's interrupt, a halted processor stays so.
+            if (idle && halted() && !pic_.pending())
+                skipIdle(recompiling_ ? std::max(batch_, 16) : ran, end);
+            continue;
+        }
+        // Something happens during this instruction. Interrupts and lost bus clocks
+        // depend on where instructions end, so its clocks are passed on separately.
+        catchUp();
+        tickDevices(elapsed, elapsed);
+        quiet_ = quietClocks();
     }
+    catchUp();
 }
 
 // Holds the processor up for a number of bus clocks.
@@ -497,11 +522,84 @@ void Machine::wait(int busClocks)
     waitStates_ += at_ ? int((int64_t(busClocks) * cpuHz_ + kClockHz / 2) / kClockHz) : busClocks;
 }
 
-void Machine::tickDevices(int clocks)
+// Does what the main loop would do with a halted processor, whose steps all take
+// `stepClocks`, until just before a device needs attention or the loop ends.
+void Machine::skipIdle(int stepClocks, int64_t end)
 {
-    pitPhase_ += clocks;
-    while (pitPhase_ >= 4) {
-        pitPhase_ -= 4;
+    const int64_t room = std::min<int64_t>(quiet_ - owed_, end - clock_);  // elapsed has to stay below
+    if (room <= 1)
+        return;
+    int64_t steps, elapsed;
+    if (at_) {
+        const int64_t phase = int64_t(stepClocks) * kClockHz;
+        steps = (room * cpuHz_ - 1 - cpuPhase_) / phase;
+        cpuPhase_ += steps * phase;
+        elapsed = cpuPhase_ / cpuHz_;
+        cpuPhase_ -= elapsed * cpuHz_;
+        cpu386_.idled(steps * stepClocks);
+    } else {
+        steps = (room - 1) / stepClocks;
+        elapsed = steps * stepClocks;
+    }
+    if (fpu_)
+        updateFpu(int(std::min<int64_t>(steps * stepClocks, INT32_MAX)));
+    owed_ += int(elapsed);
+    clock_ += elapsed;
+}
+
+// For how many bus clocks no device needs attention; see quiet.h.
+int Machine::quietClocks() const
+{
+    int quiet = std::min({at_ ? kbc_.quietClocks() : keyboard_.quietClocks(),
+                          at_ ? cmos_.quietClocks() : hdc_.quietClocks(),
+                          at_ ? ata_.quietClocks() : kQuiet, fdc_.quietClocks(), video_->quietClocks()});
+    for (size_t i = 0; i < uart_.size(); ++i)
+        if (config_.serial[i].type != SerialType::None)
+            quiet = std::min(quiet, uart_[i].quietClocks());
+    // Of the timer's outputs, the board watches the first for interrupts and the second
+    // for memory refresh. The speaker can wait.
+    if (timer0Out_ != pit_.out(0) || timer1Out_ != pit_.out(1))
+        return 0;
+    const int ticks = std::min(pit_.quietTicks(0), pit_.ticksBeforeRise(1));
+    return std::min(quiet, (ticks + 1) * 4 - pitPhase_);
+}
+
+// Passes on the clocks owed to the devices, during which nothing happens.
+void Machine::catchUp()
+{
+    if (!owed_)
+        return;
+    const int clocks = std::exchange(owed_, 0);
+    quiet_ -= clocks;
+    tickDevices(clocks, clocks - std::exchange(videoSeen_, 0));
+}
+
+// The same for the video card only, before a program changes the display memory.
+void Machine::tickVideo()
+{
+    if (owed_ != videoSeen_)
+        video_->tick(owed_ - std::exchange(videoSeen_, owed_));
+}
+
+// Programs may see and change anything about the devices through their ports.
+void Machine::beforePortAccess()
+{
+    catchUp();
+    quiet_ = 0;
+}
+
+void Machine::tickTimer(int ticks)
+{
+    while (ticks > 0) {
+        if (timer0Out_ == pit_.out(0) && timer1Out_ == pit_.out(1)) {
+            if (const int quiet = std::min(ticks, pit_.quietTicks())) {
+                pit_.skip(quiet);
+                speaker_.tick((portB_ & 0x02) && pit_.out(2), quiet);
+                ticks -= quiet;
+                continue;
+            }
+        }
+        --ticks;
         pit_.tick();
         speaker_.tick((portB_ & 0x02) && pit_.out(2));
         const bool out = pit_.out(1);
@@ -514,8 +612,16 @@ void Machine::tickDevices(int clocks)
             }
         }
         timer1Out_ = out;
-        pic_.setLine(0, pit_.out(0));
+        timer0Out_ = pit_.out(0);
+        pic_.setLine(0, timer0Out_);
     }
+}
+
+void Machine::tickDevices(int clocks, int videoClocks)
+{
+    pitPhase_ += clocks;
+    tickTimer(pitPhase_ / 4);
+    pitPhase_ %= 4;
     if (at_) {
         kbc_.tick(clocks);
         cmos_.tick(clocks);
@@ -528,7 +634,8 @@ void Machine::tickDevices(int clocks)
     for (size_t i = 0; i < uart_.size(); ++i)
         if (config_.serial[i].type != SerialType::None)
             uart_[i].tick(clocks);
-    video_->tick(clocks);
+    if (videoClocks)
+        video_->tick(videoClocks);
     updateIrqs();
 }
 
@@ -542,6 +649,7 @@ void Machine::updateFpu(int cpuClocks)
         if (at_) {
             fpuLatch_ = true;
             holdBusy(true);
+            quiet_ = 0;  // for its interrupt line
         } else if (nmiEnabled_) {
             cpu_.raiseNmi();
         }
@@ -659,6 +767,7 @@ void Machine::busWrite(uint32_t addr, uint8_t value)
         store(shadow_, addr - kShadowBase);
     } else if (addr >= 0xA0000 && addr < kVideoRomBase && video_->decodesMemory(addr)) {
         wait(video_->memoryWaitStates());
+        tickVideo();
         video_->memWrite(addr, value);
     }
 }
@@ -886,6 +995,7 @@ void Machine::writeCard(uint16_t port, uint8_t v)
 
 uint8_t Machine::ioRead(uint16_t port)
 {
+    beforePortAccess();
     waitStates_ += ioWait_;
     port &= 0x3FF;  // cards decode ten address lines
     uint8_t v;
@@ -899,6 +1009,7 @@ uint8_t Machine::ioRead(uint16_t port)
 
 void Machine::ioWrite(uint16_t port, uint8_t v)
 {
+    beforePortAccess();
     waitStates_ += ioWait_;
     port &= 0x3FF;
     if (port >= 0x100)
@@ -915,6 +1026,7 @@ uint16_t Machine::ioRead16(uint16_t port)
 {
     if (!at_ || (port & 0x3FF) != 0x1F0)
         return CpuBus::ioRead16(port);
+    beforePortAccess();
     waitStates_ += ioWait_ / 4;
     const uint16_t v = ata_.readData();
     updateIrqs();
@@ -927,6 +1039,7 @@ void Machine::ioWrite16(uint16_t port, uint16_t value)
         CpuBus::ioWrite16(port, value);
         return;
     }
+    beforePortAccess();
     waitStates_ += ioWait_ / 4;
     ata_.writeData(value);
     updateIrqs();

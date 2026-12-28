@@ -26,6 +26,7 @@ public:
     void writeCommand(uint8_t v);
 
     void tick(int clocks);
+    int quietClocks() const;  // see quiet.h
     bool irq() const { return outputFull_ && (commandByte_ & 0x01); }
     bool a20() const { return outputPort_ & 0x02; }
     // True once after software pulsed the processor's reset line.

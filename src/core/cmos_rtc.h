@@ -20,6 +20,7 @@ public:
     void write(uint8_t v);
 
     void tick(int clocks);
+    int quietClocks() const;  // see quiet.h
     bool irq() const { return flags_ & 0x80; }
 
     // Direct access to the memory, bypassing the clock registers.
@@ -32,6 +33,7 @@ private:
     enum : uint8_t { Periodic = 0x40, Alarm = 0x20, Update = 0x10 };
 
     void raise(uint8_t cause);
+    int64_t periodicClocks() const;
     void advanceSecond();
     bool alarmMatches() const;
     uint8_t encode(int v) const;

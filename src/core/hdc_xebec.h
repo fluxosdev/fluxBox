@@ -23,6 +23,7 @@ public:
     void setSwitches(uint8_t v) { switches_ = v; }
 
     void tick(int clocks);
+    int quietClocks() const;  // see quiet.h
     bool irq() const { return irq_; }
 
     uint8_t read(int port);  // port & 3

@@ -23,7 +23,7 @@ private:
     bool doubleScan() const override { return crtc_[9] & 0x80; }
     bool cursorLine() const override;
     int fontOffset(bool second) const override;
-    uint16_t mapAddress(uint16_t counter, int rowScan) const override;
+    bool doubleWords() const override { return crtc_[0x14] & 0x40; }
     uint8_t monitorColour(uint8_t palette) const override;
     bool eightBitPixels() const override { return gfx_[5] & 0x40; }
     void writeCrtc(uint8_t v) override;

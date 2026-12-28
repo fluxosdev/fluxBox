@@ -61,6 +61,8 @@ public:
     // comes back early around every port access, so that the board can bring its
     // devices up to date. The coprocessor has been ticked for the clocks returned.
     int run(int clocks);
+    // The board has skipped this many clocks of a halted processor.
+    void idled(int64_t clocks);
     // Something other than this processor wrote to a page known from directPage().
     void memoryWritten(const uint8_t *page, uint32_t offset);
 

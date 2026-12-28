@@ -7,6 +7,8 @@
 
 #include "fpu8087.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace fb {
@@ -31,12 +33,54 @@ public:
     }
     virtual bool interruptPending() = 0;
     virtual uint8_t interruptAcknowledge() = 0;
-    // The host's copy of a 4 KB page of plain memory, so that the 80386 can skip the
-    // calls above; null if accesses must go through them. ROM is not writable.
+    // The host's copy of a 4 KB page of plain memory, so that the processors can skip
+    // the calls above; null if accesses must go through them. ROM is not writable.
     virtual uint8_t *directPage(uint32_t, bool /*write*/) { return nullptr; }
     // The processor clocks that accesses since the last call have to wait for the bus.
     // Asking takes over counting them.
     virtual int takeWaitClocks() { return 0; }
+};
+
+// The memory as the 8088 and the 80286 see it. Remembers where the host keeps pages
+// of plain memory, so that most accesses do not have to go through the bus.
+class DirectMemory {
+public:
+    explicit DirectMemory(CpuBus &bus) : bus_(bus) {}
+
+    uint8_t read(uint32_t addr)
+    {
+        const Page &p = page(addr);
+        return p.read ? p.read[addr & 0xFFF] : bus_.memRead(addr);
+    }
+    void write(uint32_t addr, uint8_t v)
+    {
+        const Page &p = page(addr);
+        if (p.write)
+            p.write[addr & 0xFFF] = v;
+        else
+            bus_.memWrite(addr, v);
+    }
+    // For when CpuBus::directPage() would answer differently from before.
+    void flush() { pages_ = {}; }
+
+private:
+    struct Page {
+        uint32_t number = ~0u;
+        const uint8_t *read = nullptr;
+        uint8_t *write = nullptr;
+    };
+    const Page &page(uint32_t addr)
+    {
+        const uint32_t number = addr >> 12;
+        Page &p = pages_[number % kPages];
+        if (p.number != number)
+            p = {number, bus_.directPage(addr & ~0xFFFu, false), bus_.directPage(addr & ~0xFFFu, true)};
+        return p;
+    }
+
+    static constexpr size_t kPages = 256;  // all that an 8088 can address
+    CpuBus &bus_;
+    std::array<Page, kPages> pages_{};
 };
 
 class Cpu8088 {
@@ -49,7 +93,7 @@ public:
         AlwaysSet = 0xF002
     };
 
-    explicit Cpu8088(CpuBus &bus) : bus_(bus) { reset(); }
+    explicit Cpu8088(CpuBus &bus) : bus_(bus), memory_(bus) { reset(); }
 
     void reset();
 
@@ -123,6 +167,7 @@ private:
     int finishTiming();
 
     CpuBus &bus_;
+    DirectMemory memory_;
     Fpu *fpu_ = nullptr;
     uint16_t flags_ = AlwaysSet;
 

@@ -96,7 +96,14 @@ private:
     void loadCmos();
     void setSwitches();
     void wait(int busClocks);
-    void tickDevices(int clocks);
+    void tickDevices(int clocks, int videoClocks);
+    void tickTimer(int ticks);
+    void tickVideo();
+    void catchUp();
+    void beforePortAccess();
+    bool halted() const { return i386_ ? cpu386_.halted() : at_ ? cpu286_.halted() : cpu_.halted(); }
+    void skipIdle(int stepClocks, int64_t end);
+    int quietClocks() const;
     void updateIrqs();
     void updateFpu(int cpuClocks);
     uint8_t readPortA() const;
@@ -142,10 +149,10 @@ private:
     bool nmiEnabled_ = false;     // port A0h of the PC and XT
     uint8_t portB_ = 0;
     uint8_t port92_ = 0;          // the PS/2's fast A20 gate and reset, on 386 boards
-    bool gateOpen_ = false;       // a20(), as the 80386 last saw it
+    bool gateOpen_ = false;       // a20(), as the processor last saw it
     uint8_t ppiControl_ = 0x9B;
     uint8_t switches1_ = 0, switches2_ = 0;
-    bool timer1Out_ = false;
+    bool timer0Out_ = false, timer1Out_ = false;  // as the board last saw them
     bool refreshToggle_ = false;
     std::array<uint8_t, 16> pages_{};  // the AT's page registers, readable and all 8 bits
     int cpuHz_ = kClockHz;
@@ -155,6 +162,11 @@ private:
     int ioWait_ = 1;                   // CPU clocks the board adds to an I/O cycle
     int waitStates_ = 0;               // in CPU clocks
     int64_t clock_ = 0;
+    // The devices are not brought up to date after every instruction, but when one of
+    // them has something to do or is accessed.
+    int owed_ = 0;                     // bus clocks that they have not seen yet
+    int videoSeen_ = 0;                // the part of them that the video card has seen
+    int quiet_ = 0;                    // they need attention when owed_ gets here
 };
 
 } // namespace fb

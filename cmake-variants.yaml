@@ -1,0 +1,18 @@
+# Build types offered by the CMake Tools extension of VS Code, which would otherwise
+# start with Debug. On the command line CMakeLists.txt makes Release the default.
+buildType:
+  default: release
+  description: Build type
+  choices:
+    release:
+      short: Release
+      long: Optimized, for normal use
+      buildType: Release
+    debug:
+      short: Debug
+      long: For a debugger; emulation is several times slower
+      buildType: Debug
+    relwithdebinfo:
+      short: RelWithDebInfo
+      long: Optimized, with debug information for profiling
+      buildType: RelWithDebInfo
