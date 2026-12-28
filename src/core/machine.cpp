@@ -421,6 +421,11 @@ void Machine::reset()
     pic_.reset();
     pic2_.reset();
     pit_.reset(at_);
+    if (cpu32_ && !compaq_) {
+        // The memory is being refreshed from the start on these boards. SeaBIOS counts on that.
+        pit_.write(3, 0x54);
+        pit_.write(1, 18);
+    }
     dma_.reset();
     dma2_.reset();
     keyboard_.reset();

@@ -1835,6 +1835,35 @@ void testCompaqBoard()
     }
 }
 
+// SeaBIOS expects the memory refresh to be going already. DOS's KEYB waits for it in port 61h.
+void testRefresh()
+{
+    static const uint8_t program[] = {
+        0xFA, 0x31, 0xC0, 0x8E, 0xD8,              // cli; ds = 0
+        0xB9, 0xE8, 0x03,                          // mov cx, 1000
+        0xE4, 0x61, 0x24, 0x10, 0x38, 0xE0,        // wait until bit 4 of port 61h changes
+        0x74, 0xF8, 0x88, 0xC4, 0xE2, 0xF4,
+        0xC6, 0x06, 0x00, 0x05, 0x5A, 0xF4,        // mov byte [500h], 5Ah; hlt
+    };
+    static const uint8_t start[] = {0xEA, 0x00, 0x00, 0x00, 0xF0};
+    for (const fb::MachineType machine : {fb::MachineType::Generic386, fb::MachineType::Generic486}) {
+        fb::MachineConfig c;
+        c.machine = machine;
+        c.bios = fb::BiosVersion::SeaBios;
+        c.ramKb = 1024;
+        fb::SystemRoms roms;
+        roms.system.assign(0x20000, 0xFF);
+        roms.present.assign(16, true);
+        std::copy(std::begin(program), std::end(program), roms.segmentF());
+        std::copy(std::begin(start), std::end(start), roms.segmentF() + 0xFFF0);
+        fb::Machine m(c, std::move(roms));
+        m.run(fb::Machine::kClockHz / 1000 * 14);
+        CHECK(m.peek(0x500) == 0);  // once in 15.1 us
+        m.run(fb::Machine::kClockHz / 1000 * 3);
+        CHECK(m.peek(0x500) == 0x5A);
+    }
+}
+
 // What makes the settings dialog offer to restart a running machine.
 void testSameHardware()
 {
@@ -2140,6 +2169,7 @@ int main(int argc, char **argv)
     testValidation();
     testFloppySeek();
     testCompaqBoard();
+    testRefresh();
     testSameHardware();
     testPacing();
     testConfigFiles(dir);
