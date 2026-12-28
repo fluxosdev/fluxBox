@@ -192,7 +192,9 @@ void Fdc765::startSeek(int target, bool recalibrate)
     const int steps = recalibrate ? (d ? d->cylinder : 77) : std::abs(target - u.pcn);
 
     u.seeking = true;
-    u.seekClocks = (1 + int64_t(steps) * (16 - stepRate_) * 2) * kClocksPerMs;
+    // The step rate counts milliseconds at 500 kbit/s. The controller's clock, and with it the
+    // step rate, slows down with the data rate.
+    u.seekClocks = kClocksPerMs + int64_t(steps) * (16 - stepRate_) * kClocksPerMs * 500 / dataRate();
     u.st0 = uint8_t(0x20 | unit_ | (recalibrate ? 0 : head_ << 2));
     if (recalibrate) {
         if (d)
@@ -235,10 +237,15 @@ int Fdc765::mediaCylinder() const
 
 int64_t Fdc765::rotation() const { return kClockHz / (media().type == FloppyType::M1_2 ? 6 : 5); }
 
-int64_t Fdc765::clocksPerByte() const
+int Fdc765::dataRate() const
 {
     static const int kbits[4] = {500, 300, 250, 250};
-    return int64_t(kClockHz) * 8 / (kbits[highDensity_ ? rate_ : 2] * 1000);
+    return kbits[highDensity_ ? rate_ : 2];
+}
+
+int64_t Fdc765::clocksPerByte() const
+{
+    return int64_t(kClockHz) * 8 / (dataRate() * 1000);
 }
 
 void Fdc765::beginExecution()

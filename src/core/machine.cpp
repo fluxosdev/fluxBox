@@ -16,6 +16,12 @@ constexpr uint32_t kVideoRomBase = 0xC0000;
 constexpr uint32_t kFixedDiskRomBase = 0xC8000;
 constexpr uint32_t kShadowBase = 0xC8000;
 constexpr uint32_t kExtendedBase = 0x100000;
+// The Deskpro 386 has 1 MB on its first memory board. The part that adapters and ROM hide
+// shows below 16 MB, and its last 128 KB can take the place of the ROM.
+constexpr uint32_t kCompaqUpperBase = 0xFA0000;
+constexpr uint32_t kCompaqUpperEnd = 0x1000000;
+constexpr uint32_t kCompaqRomBase = 0xE0000;
+constexpr uint32_t kCompaqRegisters = 0x80C00000;
 constexpr size_t kDriveTable = 0x3FF;  // drive types in the 62X0822 ROM
 constexpr size_t kDriveEntry = 16;
 constexpr size_t kAtDriveTable = 0xE401;  // drive types in an AT BIOS, from type 1
@@ -30,6 +36,8 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
       i386_(config.is386()),
       ram_(size_t(config.ramKb) * 1024, 0),
       baseBytes_(std::min(ram_.size(), size_t(640) * 1024)),
+      compaq_(config.hasCompaqBoard()),
+      extendedAt_(compaq_ ? size_t(kExtendedBase) : baseBytes_),
       cpu_(*this),
       cpu286_(*this),
       cpu386_(*this),
@@ -75,7 +83,9 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
         fdc_.setHighDensity(true);
         // Keyboard not locked, no manufacturing jumper, all planar memory fitted;
         // the display switch says which IBM adapter is the primary one.
-        kbc_.setInputPort(config_.video == VideoType::Mda ? 0xF0 : 0xB0);
+        // Compaq's also has lines that are low for a Weitek coprocessor and for an 80387.
+        kbc_.setInputPort(uint8_t((config_.video == VideoType::Mda ? 0xF0 : 0xB0)
+                                  | (compaq_ ? 0x08 | (config_.fpu ? 0 : 0x04) : 0)));
         kbc_.setEnhancedKeyboard(i386_);
         loadCmos();
     } else {
@@ -170,7 +180,7 @@ void Machine::loadCmos()
     const int drives = config_.floppyDrives ? 0x01 | (config_.floppyDrives - 1) << 6 : 0;
     cmos_.setByte(0x14, uint8_t(display | drives | (config_.fpu ? 0x02 : 0)));
 
-    const int baseKb = int(baseBytes_ / 1024), extendedKb = config_.ramKb - baseKb;
+    const int baseKb = int(baseBytes_ / 1024), extendedKb = config_.ramKb - int(extendedAt_ / 1024);
     cmos_.setByte(0x15, uint8_t(baseKb));
     cmos_.setByte(0x16, uint8_t(baseKb >> 8));
     for (int at : {0x17, 0x30}) {
@@ -384,6 +394,8 @@ void Machine::reset()
         std::fill(shadow_.begin(), shadow_.end(), uint8_t(0));
         std::copy(roms_.system.begin(), roms_.system.end(), shadow_.end() - std::ptrdiff_t(roms_.system.size()));
     }
+    compaqRelocation_ = 0xFF;
+    compaqSetup_ = 0x40;  // cache on
     port92_ = 0;
     gateOpen_ = false;
     cpu_.reset();
@@ -692,17 +704,64 @@ uint8_t Machine::interruptAcknowledge()
 // Memory
 // ---------------------------------------------------------------------------
 
-uint8_t Machine::peek(uint32_t addr) const
+size_t Machine::ramAt(uint32_t addr, bool write) const
 {
     if (addr < baseBytes_)
-        return ram_[addr];
+        return addr;
+    if (compaq_) {
+        const bool writable = !write || (compaqRelocation_ & 0x02);
+        if (addr >= kCompaqRomBase && addr < kExtendedBase)
+            return !(compaqRelocation_ & 0x01) && writable ? addr : kNoRam;
+        if (addr >= kCompaqUpperBase && addr < kCompaqUpperEnd) {
+            const uint32_t at = addr - (kCompaqUpperEnd - kExtendedBase);
+            return at < kCompaqRomBase || writable ? at : kNoRam;
+        }
+    }
+    if (addr >= kExtendedBase && addr - kExtendedBase + extendedAt_ < ram_.size())
+        return addr - kExtendedBase + extendedAt_;
+    return kNoRam;
+}
+
+// The Deskpro 386's memory controller. Reading the first two registers tells which memory is
+// fitted, writing the first one moves the ROM's copy in RAM into place.
+uint8_t Machine::readCompaqRegister(uint32_t addr) const
+{
+    switch (addr - kCompaqRegisters) {
+    case 0: return 0x8F;  // 640 KB of base memory, no parity errors
+    case 1:  // two bits for each board, from the first: 1 = 4 MB, 2 = 1 MB, 3 = none
+        switch (config_.ramKb / 1024) {
+        case 1: return 0xFE;
+        case 2: return 0xFA;
+        case 3: return 0xEA;
+        case 4: return 0xFD;
+        default: return 0xF5;
+        }
+    case 2: return compaqSetup_;
+    case 3: return 0xFC;
+    default: return 0xFF;
+    }
+}
+
+void Machine::writeCompaqRegister(uint32_t addr, uint8_t value)
+{
+    if (addr == kCompaqRegisters) {
+        compaqRelocation_ = value;
+        cpu386_.flushTlb();
+    } else if (addr == kCompaqRegisters + 2) {
+        compaqSetup_ = value;  // which boards answer where; here all memory always does
+    }
+}
+
+uint8_t Machine::peek(uint32_t addr) const
+{
+    if (const size_t at = ramAt(addr, false); at != kNoRam)
+        return ram_[at];
     if (addr >= 0xA0000 && addr < kVideoRomBase)
         return video_->decodesMemory(addr) ? video_->memPeek(addr) : 0xFF;
     const Bytes &rom = roms_.system;
     if (addr >= kExtendedBase) {
-        const size_t at = addr - kExtendedBase + baseBytes_;
-        if (at < ram_.size())
-            return ram_[at];
+        if (compaq_ && addr >= kCompaqRegisters && addr < kCompaqRegisters + 0x1000)
+            return readCompaqRegister(addr);
         // The ROM also shows at the top of the address space, where the processor
         // starts. For an 80286 that must work with the A20 line held low, too.
         if (i386_)
@@ -727,10 +786,10 @@ uint8_t *Machine::directPage(uint32_t addr, bool write)
     auto within = [addr](Bytes &bytes, uint32_t base) {
         return addr >= base && size_t(addr - base) + 0x1000 <= bytes.size() ? &bytes[addr - base] : nullptr;
     };
-    if (addr < 0xA0000)
-        return size_t(addr) + 0x1000 <= baseBytes_ ? &ram_[addr] : nullptr;
-    if (addr >= kExtendedBase)
-        return within(ram_, kExtendedBase - uint32_t(baseBytes_));
+    if (const size_t at = ramAt(addr, write); at != kNoRam)
+        return at + 0x1000 <= ram_.size() ? &ram_[at] : nullptr;
+    if (addr < 0xA0000 || addr >= kExtendedBase)
+        return nullptr;
     if (uint8_t *page = within(shadow_, kShadowBase))
         return page;
     if (write)
@@ -757,12 +816,11 @@ void Machine::busWrite(uint32_t addr, uint8_t value)
         bytes[at] = value;
         cpu386_.memoryWritten(&bytes[at & ~size_t(0xFFF)], uint32_t(at & 0xFFF));
     };
-    if (addr < baseBytes_) {
-        store(ram_, addr);
+    if (const size_t at = ramAt(addr, true); at != kNoRam) {
+        store(ram_, at);
     } else if (addr >= kExtendedBase) {
-        const size_t at = addr - kExtendedBase + baseBytes_;
-        if (at < ram_.size())
-            store(ram_, at);
+        if (compaq_)
+            writeCompaqRegister(addr, value);
     } else if (addr >= kShadowBase && !shadow_.empty()) {
         store(shadow_, addr - kShadowBase);
     } else if (addr >= 0xA0000 && addr < kVideoRomBase && video_->decodesMemory(addr)) {
@@ -871,7 +929,7 @@ uint8_t Machine::readAtBoard(uint16_t port)
     switch (port >> 4) {
     case 0x0: case 0x1: return dma_.read(port & 0x0F);
     case 0x2: case 0x3: return pic_.read(port & 1);
-    case 0x4: case 0x5: return pit_.read(port & 3);
+    case 0x4: case 0x5: return ownTimer(port) ? pit_.read(port & 3) : 0xFF;
     case 0x6:
         if (port & 1)
             return uint8_t((portB_ & 0x0F) | (refreshToggle_ ? 0x10 : 0) | (pit_.out(2) ? 0x20 : 0));
@@ -890,7 +948,10 @@ void Machine::writeAtBoard(uint16_t port, uint8_t v)
     switch (port >> 4) {
     case 0x0: case 0x1: dma_.write(port & 0x0F, v); break;
     case 0x2: case 0x3: pic_.write(port & 1, v); break;
-    case 0x4: case 0x5: pit_.write(port & 3, v); break;
+    case 0x4: case 0x5:
+        if (ownTimer(port))
+            pit_.write(port & 3, v);
+        break;
     case 0x6:
         if (port & 1) {
             portB_ = v & 0x0F;

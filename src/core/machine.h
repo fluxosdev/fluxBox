@@ -85,9 +85,23 @@ private:
 
     // An AT holds the 21st address line low until software opens the gate.
     bool a20() const { return kbc_.a20() || (port92_ & 0x02); }
-    uint32_t gated(uint32_t addr) const { return at_ && !a20() ? addr & ~0x100000u : addr; }
+    // On Compaq's board that only concerns the second megabyte: the BIOS of 01/28/88 uses its
+    // copy below 16 MB with the gate closed.
+    uint32_t gated(uint32_t addr) const
+    {
+        return at_ && !a20() && (!compaq_ || addr >> 20 == 1) ? addr & ~0x100000u : addr;
+    }
     void resetProcessor();
     void holdBusy(bool on);
+
+    // Where an address is in ram_, or kNoRam.
+    static constexpr size_t kNoRam = SIZE_MAX;
+    size_t ramAt(uint32_t addr, bool write) const;
+    // IBM's board repeats the timer up to port 5Fh. Compaq's has another one from 48h on, which
+    // slows the processor down for old games and is not emulated.
+    bool ownTimer(uint16_t port) const { return !compaq_ || port < 0x44; }
+    uint8_t readCompaqRegister(uint32_t addr) const;
+    void writeCompaqRegister(uint32_t addr, uint8_t value);
 
     // The bus itself, as DMA sees it: no A20 gate.
     uint8_t busRead(uint32_t addr);
@@ -125,6 +139,9 @@ private:
     bool recompiling_ = false;
     std::vector<uint8_t> ram_;    // base memory, then extended memory
     size_t baseBytes_ = 0;
+    const bool compaq_;           // with the memory controller of the Deskpro 386
+    size_t extendedAt_ = 0;       // where in ram_ the memory from 1 MB up starts
+    uint8_t compaqRelocation_ = 0xFF, compaqSetup_ = 0;
     std::vector<uint8_t> shadow_; // RAM at C8000-FFFFF in place of the ROMs; empty if not used
 
     Cpu8088 cpu_;

@@ -1111,6 +1111,101 @@ void testValidation()
     c.bios = fb::BiosVersion::SeaBios;
     c.video = fb::VideoType::Vga;
     CHECK(hasFatal(c));  // 32-bit code
+
+    c = {};
+    c.machine = fb::MachineType::Generic386;
+    c.bios = fb::BiosVersion::Compaq1988May;
+    c.floppies[0].type = fb::FloppyType::M1_44;
+    c.ramKb = 8192;
+    CHECK(fb::validate(c).empty() && c.clockMhz() == 16 && c.hasCompaqBoard());
+    c.bios = fb::BiosVersion::Compaq1986Sep;
+    CHECK(!hasFatal(c) && fb::validate(c).size() == 1);  // a note about the drive
+    c.ramKb = 16384;
+    CHECK(hasFatal(c));
+    c.ramKb = 1024;
+    c.customBios = "other.bin";
+    CHECK(!c.hasCompaqBoard());
+    c.customBios.clear();
+    c.machine = fb::MachineType::Generic286;
+    CHECK(hasFatal(c));
+}
+
+// The heads step twice as fast at 500 kbit/s as at 250.
+void testFloppySeek()
+{
+    auto seekMs = [](bool highDensity, int rate) {
+        fb::Dma8237 dma;
+        fb::Fdc765 fdc(dma);
+        fdc.setHighDensity(highDensity);
+        fdc.setDriveType(0, fb::FloppyType::M1_44);
+        fdc.reset();
+        fdc.write(2, 0x1C);
+        fdc.write(7, uint8_t(rate));
+        for (int i = 0; i < 4; ++i) {  // the interrupts of the reset
+            fdc.write(5, 0x08);
+            fdc.read(5);
+            fdc.read(5);
+        }
+        for (int v : {0x03, 0xDF, 0x02, 0x0F, 0x00, 0x14})  // step rate Dh, seek to cylinder 20
+            fdc.write(5, uint8_t(v));
+        CHECK(!fdc.irq());
+        int ms = 0;
+        for (; !fdc.irq() && ms < 1000; ++ms)
+            fdc.tick(fb::Fdc765::kClockHz / 1000);
+        return ms;
+    };
+    CHECK(seekMs(true, 0) == 61);
+    CHECK(seekMs(true, 1) == 101);
+    CHECK(seekMs(true, 2) == 121);
+    CHECK(seekMs(false, 0) == 121);  // the PC's adapter has one rate only
+}
+
+// The memory controller of the Deskpro 386, driven like Compaq's BIOS does it.
+void testCompaqBoard()
+{
+    static const uint8_t program[] = {
+        0xFA,                                            // cli
+        0x66, 0x2E, 0x0F, 0x01, 0x16, 0x80, 0x00,        // lgdt cs:[80h]
+        0x0F, 0x20, 0xC0, 0x0C, 0x01, 0x0F, 0x22, 0xC0,  // protected mode
+        0xEB, 0x00,
+        0xB8, 0x08, 0x00, 0x8E, 0xD8, 0x8E, 0xC0,        // ds = es = all 4 GB
+        0x66, 0xBE, 0x00, 0x00, 0x0F, 0x00,              // copy the ROM from F0000h
+        0x66, 0xBF, 0x00, 0x00, 0xFF, 0x00,              // to FF0000h
+        0x66, 0xB9, 0x00, 0x40, 0x00, 0x00,
+        0xFC, 0x67, 0xF3, 0x66, 0xA5,
+        0x67, 0xC6, 0x05, 0x34, 0x12, 0xFF, 0x00, 0x5A,  // mov byte [FF1234h], 5Ah
+        0x67, 0xC6, 0x05, 0x00, 0x00, 0xC0, 0x80, 0xFC,  // the copy replaces the ROM, write-protected
+        0x67, 0xC6, 0x05, 0x34, 0x12, 0x0F, 0x00, 0x77,  // mov byte [F1234h], 77h: no effect
+        0xB0, 0xD1, 0xE6, 0x64, 0xB0, 0xDD, 0xE6, 0x60,  // close the A20 gate
+        0x90, 0x67, 0xA0, 0x34, 0x12, 0xFF, 0x00,        // mov al, [FF1234h]
+        0x67, 0xA2, 0x00, 0x05, 0x00, 0x00,              // mov [500h], al
+        0x67, 0xC6, 0x05, 0x00, 0x05, 0x10, 0x00, 0x33,  // mov byte [100500h], 33h: wraps to 500h
+        0x67, 0xA2, 0x01, 0x05, 0x00, 0x00,              // mov [501h], al
+        0xF4, 0xEB, 0xFD,
+    };
+    static_assert(sizeof program <= 0x80);
+    static const uint8_t table[] = {0x0F, 0, 0x90, 0, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                    0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0x92, 0xCF, 0};
+    static const uint8_t start[] = {0xEA, 0x00, 0x00, 0x00, 0xF0};
+    for (bool recompiler : {false, true}) {
+        fb::MachineConfig c;
+        c.machine = fb::MachineType::Generic386;
+        c.bios = fb::BiosVersion::Compaq1988May;
+        c.recompiler = recompiler;
+        c.ramKb = 2048;
+        fb::SystemRoms roms;
+        roms.system.assign(0x20000, 0xFF);
+        roms.present.assign(16, true);
+        std::copy(std::begin(program), std::end(program), roms.segmentF());
+        std::copy(std::begin(table), std::end(table), roms.segmentF() + 0x80);
+        std::copy(std::begin(start), std::end(start), roms.segmentF() + 0xFFF0);
+        fb::Machine m(c, std::move(roms));
+        CHECK(m.peek(0xF1234) == 0xFF && m.peek(0x80C00001) == 0xFA);  // two boards of 1 MB
+        m.run(fb::Machine::kClockHz / 10);
+        CHECK(m.peek(0xF1234) == 0x5A && m.peek(0xFF1234) == 0x5A && m.peek(0xF0000) == 0xFA);
+        CHECK(m.peek(0x500) == 0x33 && m.peek(0x501) == 0x5A);
+        CHECK(m.peek(0x100500) == 0 && m.peek(0x1FFFFF) == 0 && m.peek(0x200000) == 0xFF);
+    }
 }
 
 // What makes the settings dialog offer to restart a running machine.
@@ -1378,6 +1473,8 @@ int main(int argc, char **argv)
     testVga();
     testDiskImages(dir);
     testValidation();
+    testFloppySeek();
+    testCompaqBoard();
     testSameHardware();
     testPacing();
     testConfigFiles(dir);

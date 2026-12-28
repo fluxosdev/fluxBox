@@ -59,6 +59,11 @@ const KnownRom kKnownRoms[] = {
     {0xb2de9923, 65536, "atlas-286"},           // 0.91, PB686 build
     {0x9dfe9087, 131072, "seabios"},            // 1.16.3, fluxBox's build
     {0x280b6a45, 32256, "seavgabios"},          // 1.16.3, fluxBox's build
+    {0x738d4e45, 32768, "compaq-1986-09-04"},
+    {0x47d39a3d, 32768, "compaq-1988-01-28"},
+    {0x8f656048, 32768, "compaq-1988-05-10"},
+    {0xa9734a87, 16384, "compaq-1989-04-14/even"},  // 109592-005, U11
+    {0x791a1c78, 16384, "compaq-1989-04-14/odd"},   // 109591-005, U13
     {0x03b3f90d, 32768, "vga"},                 // PS/2 Display Adapter; the ROM starts at 2000h
     {0x6c12d745, 24576, "vga"},                 // the same, without what comes before
 };
@@ -220,6 +225,23 @@ SystemRoms selectRoms(const RomLibrary &library, const MachineConfig &config)
             place(*rom, space - rom->size());
         else
             out.missing.push_back("Atlas 286 (the atlas286 folder that comes with fluxBox)");
+    } else if (config.hasCompaqBoard()) {
+        Bytes data;
+        const Bytes *even = library.find(std::string(bios.key) + "/even"), *odd = library.find(std::string(bios.key) + "/odd");
+        if (const Bytes *rom = library.find(bios.key)) {
+            data = *rom;
+        } else if (even && odd) {
+            for (size_t i = 0; i < even->size(); ++i) {
+                data.push_back((*even)[i]);
+                data.push_back((*odd)[i]);
+            }
+        }
+        if (data.empty()) {
+            out.missing.push_back(std::string("BIOS of the ") + bios.name);
+        } else {  // the board ignores an address line, so the 32 KB show twice
+            place(data, space - 0x10000);
+            place(data, space - 0x8000);
+        }
     } else if (config.isAt()) {
         // Two chips, one for each half of the data bus.
         const Bytes *even = nullptr, *odd = nullptr;

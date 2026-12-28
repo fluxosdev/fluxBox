@@ -133,6 +133,18 @@ if(FLUXBOX_ROM_DIR)
         endforeach()
     endif()
 
+    # Compaq's BIOS has no BASIC to start.
+    function(add_compaq_test name)
+        expected_fpu(fpu ${ARGN})
+        add_test(NAME compaq-${name} COMMAND fluxbox-headless --roms ${FLUXBOX_ROM_DIR} --386 ${ARGN} --cga
+            "until=Non-System disk@90" expect-ram=640 ${fpu} ctrl-alt-del wait=3 "until=Non-System disk@90")
+        set_tests_properties(compaq-${name} PROPERTIES TIMEOUT 120)
+    endfunction()
+    add_compaq_test(1986-09-04 --bios compaq-1986-09-04 --ram 1024)
+    add_compaq_test(1988-01-28 --bios compaq-1988-01-28 --ram 2048)
+    add_compaq_test(1988-05-10-fpu --bios compaq-1988-05-10 --ram 4096 --fpu)
+    add_compaq_test(1989-04-14-recompiler --bios compaq-1989-04-14 --ram 8192 --recompiler)
+
     add_boot_test(pc-1981-04-24-mda 64 --pc --bios pc-1981-04-24 --mda --drives 0)
     add_boot_test(pc-1981-10-19-16k 16 --pc --cga --drives 0)
     add_boot_test(pc-1981-10-19-cga 256 --pc --cga --drives 0)

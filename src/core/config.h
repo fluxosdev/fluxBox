@@ -29,6 +29,10 @@ enum class BiosVersion {
     AtlasAt,    // Atlas 286, open source, shipped with fluxBox: build for the 5170
     Atlas286,   // Atlas 286 for 286 clone boards
     SeaBios,    // SeaBIOS, open source, shipped with fluxBox; needs a 386
+    Compaq1986Sep,  // 09/04/86, Compaq Deskpro 386; these come with that machine's memory board
+    Compaq1988Jan,  // 01/28/88
+    Compaq1988May,  // 05/10/88
+    Compaq1989Apr,  // 04/14/89
 };
 
 struct FloppyConfig {
@@ -72,6 +76,8 @@ struct MachineConfig {
     // Built like an AT: an 80286 or 80386 with the AT's board.
     bool isAt() const { return machine == MachineType::At5170 || machine == MachineType::Generic286 || is386(); }
     bool is386() const { return machine == MachineType::Generic386; }
+    // Compaq's BIOS drives the memory controller of the Deskpro 386, so the board gets one.
+    bool hasCompaqBoard() const;
     const char *fpuName() const { return is386() ? "80387" : isAt() ? "80287" : "8087"; }
     // The clock of an 80286 or 80386 in MHz, with the default filled in.
     int clockMhz() const;
@@ -100,6 +106,7 @@ const std::vector<BiosInfo> &biosList();
 const BiosInfo &biosInfo(BiosVersion v);
 BiosVersion defaultBios(MachineType machine);
 bool isAtlas(BiosVersion v);
+bool isCompaq(BiosVersion v);
 
 // RAM sizes the machine's switches and BIOS can represent. On an AT, sizes above
 // 640 KB are 640 KB of base memory plus the rest from 1 MB up.

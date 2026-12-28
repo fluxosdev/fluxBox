@@ -22,6 +22,10 @@ const std::vector<BiosInfo> &biosList()
         {BiosVersion::AtlasAt, MachineType::At5170, "atlas-at", "Atlas 286 0.91 (open source)", 256, 8192, 0, true, 8},
         {BiosVersion::Atlas286, MachineType::Generic286, "atlas-286", "Atlas 286 0.91 (open source)", 640, 8192, 0, true, 12},
         {BiosVersion::SeaBios, MachineType::Generic386, "seabios", "SeaBIOS 1.16.3 (open source)", 1024, 65536, 0, true, 33},
+        {BiosVersion::Compaq1986Sep, MachineType::Generic386, "compaq-1986-09-04", "Compaq Deskpro 386, 09/04/86 (experimental)", 1024, 8192, 0, true, 16},
+        {BiosVersion::Compaq1988Jan, MachineType::Generic386, "compaq-1988-01-28", "Compaq Deskpro 386, 01/28/88 (experimental)", 1024, 8192, 0, true, 16},
+        {BiosVersion::Compaq1988May, MachineType::Generic386, "compaq-1988-05-10", "Compaq Deskpro 386, 05/10/88 (experimental)", 1024, 8192, 0, true, 16},
+        {BiosVersion::Compaq1989Apr, MachineType::Generic386, "compaq-1989-04-14", "Compaq Deskpro 386, 04/14/89 (experimental)", 1024, 8192, 0, true, 16},
     };
     return list;
 }
@@ -40,11 +44,19 @@ bool BiosInfo::fits(MachineType m) const
 
 bool isAtlas(BiosVersion v) { return v == BiosVersion::AtlasAt || v == BiosVersion::Atlas286; }
 
+bool isCompaq(BiosVersion v)
+{
+    return v == BiosVersion::Compaq1986Sep || v == BiosVersion::Compaq1988Jan || v == BiosVersion::Compaq1988May
+           || v == BiosVersion::Compaq1989Apr;
+}
+
+bool MachineConfig::hasCompaqBoard() const { return is386() && customBios.empty() && isCompaq(bios); }
+
 int MachineConfig::clockMhz() const
 {
     if (cpuMhz)
         return cpuMhz;
-    return biosInfo(is386() ? BiosVersion::SeaBios : bios).mhz;
+    return biosInfo(is386() && !isCompaq(bios) ? BiosVersion::SeaBios : bios).mhz;
 }
 
 BiosVersion defaultBios(MachineType machine)
@@ -129,6 +141,11 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
             issues.push_back({false, std::string("This BIOS is older than ") + floppyTypeName(type)
                                          + " drives. Choose the 11/15/85 BIOS or Atlas to use one."});
     }
+
+    for (int i = 0; c.hasCompaqBoard() && c.bios == BiosVersion::Compaq1986Sep && i < std::min(c.floppyDrives, 2); ++i)
+        if (c.floppies[size_t(i)].type == FloppyType::M1_44)
+            issues.push_back({false, "This BIOS is older than 1.44M drives and cannot start from them. Choose a later one "
+                                     "or a 1.2M drive."});
 
     for (size_t i = 0; i < c.hardDisks.size(); ++i) {
         const HardDiskConfig &d = c.hardDisks[i];

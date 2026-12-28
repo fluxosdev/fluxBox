@@ -5,7 +5,8 @@ A low-level emulator of the 1981 IBM PC (5150), the 1983 IBM PC/XT (5160), the 1
 
 fluxBox emulates the chips and runs a real BIOS on them, either IBM's or an open-source one:
 [GLaBIOS](https://glabios.org) for the PC and XT, [Atlas 286](https://barelybooting.com/atlas286/) for the 286
-machines, [SeaBIOS](https://www.seabios.org) for the 386. No BIOS call is intercepted or replaced.
+machines, [SeaBIOS](https://www.seabios.org) for the 386, which also runs Compaq's Deskpro 386 BIOS. No BIOS call is
+intercepted or replaced.
 
 | Part | PC, PC/XT and XT clone | PC/AT, generic 286 and generic 386 |
 | --- | --- | --- |
@@ -43,6 +44,7 @@ BIOSes.
 | IBM PC | BIOS of 04/24/81, 10/19/81 or 10/27/82, and Cassette BASIC C1.00 or C1.10 |
 | IBM PC/XT | BIOS of 11/08/82, 01/10/86 or 05/09/86 (two chips) |
 | IBM PC/AT | BIOS of 01/10/84, 06/10/85 or 11/15/85 (two chips, U27 and U47) |
+| Compaq Deskpro 386 BIOS in the generic 386 | BIOS of 09/04/86, 01/28/88 or 05/10/88 (32 KB), or 04/14/89 (two chips, U11 and U13) |
 | Hard disks in the PC and XT | Fixed Disk Adapter BIOS 62X0822 |
 | EGA | Enhanced Graphics Adapter BIOS 6277356 |
 | VGA, except in the 386 | BIOS of the IBM PS/2 Display Adapter (8-bit ISA card) |
@@ -94,6 +96,9 @@ rounded correctly, so the last digit of a logarithm or tangent can differ from t
 
 - **SeaBIOS** needs 1 MB of memory or more and a VGA or EGA. **Atlas 286** also runs on the 386, with any display and up
   to 8 MB.
+- **Compaq Deskpro 386** BIOSes are experimental and need ROM images. Choosing one also gives the board that machine's
+  memory controller, with 1 to 8 MB of memory. The BIOS of 09/04/86 cannot start from 1.44M drives. Not emulated: the
+  second timer that slows the processor down for old games, and the choice of which memory board answers where.
 - An empty floppy drive delays starting from the hard disk by about two seconds.
 - The board has no chipset registers, no cache and no PCI bus. A **custom BIOS** taken from a real 386 board usually
   stops early, because it was made for that board's chipset.

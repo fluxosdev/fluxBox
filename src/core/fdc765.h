@@ -82,6 +82,7 @@ private:
     bool rateMatches() const;
     int mediaCylinder() const;
     int64_t rotation() const;
+    int dataRate() const;  // in kbit/s
     int64_t clocksPerByte() const;
     int64_t clocksUntilSector(int sector) const;
     int64_t clocksUntilIndex() const;
