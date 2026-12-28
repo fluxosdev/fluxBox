@@ -80,6 +80,10 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
     QJsonObject sound;  // empty without a card
     if (m.soundBlaster.fitted)
         sound = {{"port", QString::number(m.soundBlaster.port, 16)}, {"irq", m.soundBlaster.irq}};
+    QJsonObject network;
+    if (m.network.fitted)
+        network = {{"port", QString::number(m.network.port, 16)}, {"irq", m.network.irq},
+                   {"connected", m.network.connected}};
     const QJsonObject root{
         {"fluxBoxConfig", kFormatVersion},
         {"machine", kMachines[int(m.machine)]},
@@ -97,6 +101,7 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
         {"serial", serial},
         {"ps2Mouse", m.ps2Mouse},
         {"soundBlaster", sound},
+        {"networkCard", network},
         {"romDirectory", storedPath(m.romDirectory, base)},
         {"speedPercent", config.speedPercent},
         {"phosphor", config.phosphor},
@@ -207,6 +212,12 @@ bool loadConfig(const QString &file, EmulatorConfig &out, QString &error)
         m.soundBlaster.fitted = true;
         m.soundBlaster.port = sound["port"].toString("220").toInt(nullptr, 16);
         m.soundBlaster.irq = sound["irq"].toInt(m.soundBlaster.irq);
+    }
+    if (const QJsonObject network = root["networkCard"].toObject(); !network.isEmpty()) {
+        m.network.fitted = true;
+        m.network.port = network["port"].toString("300").toInt(nullptr, 16);
+        m.network.irq = network["irq"].toInt(m.network.irq);
+        m.network.connected = network["connected"].toBool(true);
     }
 
     c.speedPercent = qBound(0, root["speedPercent"].toInt(100), 1000);

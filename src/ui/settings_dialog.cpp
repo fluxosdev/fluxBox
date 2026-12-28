@@ -58,6 +58,7 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
     tabs->addTab(createDisksPage(), tr("Disks"));
     tabs->addTab(createPortsPage(), tr("Ports"));
     tabs->addTab(createSoundPage(), tr("Sound"));
+    tabs->addTab(createNetworkPage(), tr("Network"));
     tabs->addTab(createRomsPage(), tr("ROMs"));
 
     auto *layout = new QVBoxLayout(this);
@@ -100,6 +101,10 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
     soundBlaster_->setChecked(m.soundBlaster.fitted);
     selectData(soundPort_, m.soundBlaster.port);
     selectData(soundIrq_, m.soundBlaster.irq);
+    network_->setChecked(m.network.fitted);
+    selectData(networkPort_, m.network.port);
+    fillNetworkIrqList(m.network.irq);
+    networkConnected_->setChecked(m.network.connected);
     setPath(romFolder_, m.romDirectory);
     searchedFolder_ = pathOf(romFolder_);
 
@@ -113,6 +118,7 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
         if (m.is32Bit() && (m.video == fb::VideoType::Mda || m.video == fb::VideoType::Cga))
             selectData(video_, int(fb::VideoType::Vga));
         fillCpuList(0);
+        fillNetworkIrqList(networkIrq_->currentData().toInt());
         const bool clone = m.isAt() && m.machine != fb::MachineType::At5170;
         for (const FloppyRow &row : floppies_)
             selectData(row.type, int(clone ? fb::FloppyType::M1_44 : fb::FloppyType::M1_2));
@@ -124,9 +130,9 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
         refresh();
     });
     for (QComboBox *box : {cpu_, ram_, video_, floppyCount_, floppies_[0].type, floppies_[1].type, serial_[0].device,
-                          serial_[1].device, soundPort_, soundIrq_})
+                          serial_[1].device, soundPort_, soundIrq_, networkPort_, networkIrq_})
         connect(box, &QComboBox::currentIndexChanged, this, [this] { refresh(); });
-    for (QCheckBox *box : {ps2Mouse_, soundBlaster_})
+    for (QCheckBox *box : {ps2Mouse_, soundBlaster_, network_})
         connect(box, &QCheckBox::toggled, this, [this] { refresh(); });
     for (QLineEdit *edit : {customVideoBios_, hardDisks_[0].path, hardDisks_[1].path, serial_[0].file,
                             serial_[1].file})
@@ -382,6 +388,30 @@ QWidget *SettingsDialog::createSoundPage()
     return page;
 }
 
+QWidget *SettingsDialog::createNetworkPage()
+{
+    auto *page = new QWidget;
+    auto *form = new QFormLayout(page);
+    network_ = new QCheckBox;
+    form->addRow(tr("Network card:"), network_);
+    networkPort_ = new QComboBox;
+    for (int port : {0x280, 0x300, 0x320, 0x340, 0x360})
+        networkPort_->addItem(tr("%1h").arg(port, 0, 16), port);
+    form->addRow(tr("Ports from:"), networkPort_);
+    networkIrq_ = new QComboBox;
+    form->addRow(tr("Interrupt:"), networkIrq_);
+    networkConnected_ = new QCheckBox(tr("Connect it to the internet through this computer (SLiRP)"));
+    form->addRow(tr("Cable:"), networkConnected_);
+    auto *note = new QLabel(tr("The machine needs a driver for the card, such as NE2000.COM, that is told the same "
+                               "settings. It gets its address by DHCP; by hand it is 10.0.2.15, with the router "
+                               "10.0.2.2 and the name server 10.0.2.3. The machine can reach the internet, your "
+                               "local network and, as 10.0.2.2, this computer. Old systems have no protection: "
+                               "leave the cable out for software that you do not trust."));
+    note->setWordWrap(true);
+    form->addRow(note);
+    return page;
+}
+
 QWidget *SettingsDialog::createRomsPage()
 {
     auto *page = new QWidget;
@@ -454,6 +484,18 @@ void SettingsDialog::fillCpuList(int preferredMhz)
     selectData(cpu_, preferredMhz ? preferredMhz : usual.clockMhz());
 }
 
+void SettingsDialog::fillNetworkIrqList(int preferred)
+{
+    const QSignalBlocker blocker(networkIrq_);
+    fb::MachineConfig m;
+    m.machine = machine();
+    networkIrq_->clear();
+    for (int irq : fb::networkIrqs(m.isAt()))
+        networkIrq_->addItem(irq == 2 && m.isAt() ? tr("IRQ 2 (9)") : tr("IRQ %1").arg(irq), irq);
+    selectData(networkIrq_, fb::NetworkCardConfig().irq);
+    selectData(networkIrq_, preferred);
+}
+
 EmulatorConfig SettingsDialog::config() const
 {
     EmulatorConfig c;
@@ -486,6 +528,8 @@ EmulatorConfig SettingsDialog::config() const
     }
     m.ps2Mouse = ps2Mouse_->isChecked();
     m.soundBlaster = {soundBlaster_->isChecked(), soundPort_->currentData().toInt(), soundIrq_->currentData().toInt()};
+    m.network = {network_->isChecked(), networkPort_->currentData().toInt(), networkIrq_->currentData().toInt(),
+                 networkConnected_->isChecked()};
     m.romDirectory = pathOf(romFolder_);
     c.speedPercent = speed_->currentData().toInt();
     c.phosphor = phosphor_->currentData().toString();
@@ -503,6 +547,9 @@ void SettingsDialog::refresh(bool rescanRoms)
     ps2Mouse_->setEnabled(m.hasMousePort());
     soundPort_->setEnabled(m.soundBlaster.fitted);
     soundIrq_->setEnabled(m.soundBlaster.fitted);
+    network_->setText(m.isAt() ? tr("NE2000") : tr("NE1000, the NE2000 for 8-bit slots"));
+    for (QWidget *widget : std::initializer_list<QWidget *>{networkPort_, networkIrq_, networkConnected_})
+        widget->setEnabled(m.network.fitted);
     bios_->setEnabled(m.customBios.empty());
     customVideoBios_->parentWidget()->setEnabled(m.video == fb::VideoType::Ega || m.video == fb::VideoType::Vga);
     for (size_t i = 0; i < floppies_.size(); ++i) {

@@ -341,7 +341,7 @@ void testScheduling(bool is486)
     c.video = fb::VideoType::Vga;
     if (is486) {
         c.machine = fb::MachineType::Generic486;
-        c.ps2Mouse = c.soundBlaster.fitted = true;
+        c.ps2Mouse = c.soundBlaster.fitted = c.network.fitted = true;
     } else {
         c.serial[0].type = fb::SerialType::Mouse;
     }
@@ -1735,6 +1735,31 @@ void testValidation()
     c.bios = fb::BiosVersion::Atlas286;
     CHECK(hasFatal(c));
     c = {};
+    c.machine = fb::MachineType::Generic486;
+    c.bios = fb::defaultBios(c.machine);
+    c.video = fb::VideoType::Vga;
+    c.ramKb = 4096;
+    c.ps2Mouse = c.soundBlaster.fitted = c.network.fitted = true;
+    CHECK(fb::validate(c).empty());
+    for (int irq : {2, 7, 12}) {  // the VGA, the Sound Blaster and the mouse have them
+        c.network.irq = irq;
+        CHECK(!hasFatal(c) && fb::validate(c).size() == 1);
+    }
+    c.network.irq = 6;
+    CHECK(hasFatal(c));
+    c.network = {true, 0x310, 10};
+    CHECK(hasFatal(c));
+    c = {};
+    c.network = {true, 0x320, 4};
+    CHECK(fb::validate(c).empty());
+    c.serial[0].type = fb::SerialType::Open;
+    CHECK(!hasFatal(c) && fb::validate(c).size() == 1);
+    c.hardDisks[0].image = "a.img";  // whose adapter has the same ports
+    CHECK(hasFatal(c));
+    c.network = {true, 0x300, 10};  // not in an 8-bit slot
+    CHECK(hasFatal(c));
+
+    c = {};
     c.ps2Mouse = true;  // an XT has nowhere to connect it
     c.soundBlaster.fitted = true;
     CHECK(!hasFatal(c) && !c.hasPs2Mouse());
@@ -1891,6 +1916,8 @@ void testSameHardware()
     CHECK(!same([](Config &c) { c.ps2Mouse = true; }));
     CHECK(!same([](Config &c) { c.soundBlaster.fitted = true; }));
     CHECK(same([](Config &c) { c.soundBlaster.irq = 5; }));  // of a card that is not there
+    CHECK(!same([](Config &c) { c.network.fitted = true; }));
+    CHECK(same([](Config &c) { c.network.port = 0x340; }));
     a.machine = fb::MachineType::Xt5160;  // has nothing to recompile
     CHECK(same([](Config &c) { c.recompiler = true; }));
     CHECK(same([](Config &c) { c.ps2Mouse = true; }));
@@ -1977,14 +2004,17 @@ void testConfigFiles(const QDir &dir)
     CHECK(b.machine.machine == fb::MachineType::Generic386 && b.machine.bios == fb::BiosVersion::SeaBios);
     CHECK(b.machine.recompiler);
     CHECK(b.machine.cpuMhz == 40 && b.machine.ramKb == 16384 && b.machine.video == fb::VideoType::Vga);
-    CHECK(!b.machine.ps2Mouse && !b.machine.soundBlaster.fitted);
+    CHECK(!b.machine.ps2Mouse && !b.machine.soundBlaster.fitted && !b.machine.network.fitted);
     clone.machine.machine = fb::MachineType::Generic486;
     clone.machine.cpuMhz = 100;
     clone.machine.ps2Mouse = true;
     clone.machine.soundBlaster = {true, 0x240, 5};
+    clone.machine.network = {true, 0x340, 11, false};
     CHECK(saveConfig(cloneFile, clone, error) && loadConfig(cloneFile, b, error));
     CHECK(b.machine.machine == fb::MachineType::Generic486 && b.machine.cpuMhz == 100 && b.machine.ps2Mouse);
     CHECK(b.machine.soundBlaster.fitted && b.machine.soundBlaster.port == 0x240 && b.machine.soundBlaster.irq == 5);
+    CHECK(b.machine.network.fitted && b.machine.network.port == 0x340 && b.machine.network.irq == 11
+          && !b.machine.network.connected);
     CHECK(loadConfig(file, b, error));
 
     // Images next to the config move with it.
@@ -2015,6 +2045,7 @@ void testConfigFiles(const QDir &dir)
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "serial": [{"device": "modem"}]})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "ramKb": 9999})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "soundBlaster": {"port": "300"}})"));
+    CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "xt", "video": "cga", "networkCard": {"irq": 10}})"));
     CHECK(rejects(R"({"fluxBoxConfig": 1, "machine": "pc", "bios": "xt-1982-11-08", "video": "cga"})"));
     CHECK(!loadConfig(dir.filePath("absent.fluxbox"), b, error));
 }
@@ -2088,6 +2119,19 @@ void testSettingsDialog(const QDir &dir)
     CHECK(searched(typed));
     SettingsDialog::setChosenPath(folder, chosen);
     CHECK(searched(chosen) && !searched(typed));
+
+    // The network card keeps its settings, but an 8-bit slot has fewer interrupts.
+    c = {};
+    c.machine.machine = fb::MachineType::Generic486;
+    c.machine.bios = fb::BiosVersion::SeaBios;
+    c.machine.network = {true, 0x340, 11, false};
+    const SettingsDialog networked(c);
+    const auto card = [&networked] { return networked.config().machine.network; };
+    CHECK(card().fitted && card().port == 0x340 && card().irq == 11 && !card().connected);
+    for (QComboBox *box : networked.findChildren<QComboBox *>())
+        if (const int i = box->findText("5160", Qt::MatchContains); i >= 0)
+            box->setCurrentIndex(i);
+    CHECK(card().fitted && card().port == 0x340 && card().irq == 3);
 
     // The usual speed is the machine's, whichever BIOS it has.
     c = {};

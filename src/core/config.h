@@ -62,6 +62,14 @@ struct SoundBlasterConfig {
     int irq = 7;       // 2, 3, 5 or 7
 };
 
+// An NE2000, or an NE1000 in the 8-bit slots of the PC and XT. Its jumpers choose the ports and the interrupt.
+struct NetworkCardConfig {
+    bool fitted = false;
+    int port = 0x300;       // 280h, 300h, 320h, 340h or 360h
+    int irq = 3;            // see networkIrqs()
+    bool connected = true;  // to the outside, by SLiRP
+};
+
 struct MachineConfig {
     MachineType machine = MachineType::Xt5160;
     BiosVersion bios = BiosVersion::Xt1982Nov;
@@ -78,6 +86,7 @@ struct MachineConfig {
     std::array<SerialConfig, 2> serial;     // COM1, COM2
     bool ps2Mouse = false;                  // ignored by boards without hasMousePort()
     SoundBlasterConfig soundBlaster;
+    NetworkCardConfig network;
     std::filesystem::path romDirectory;
     std::filesystem::path cmosFile;         // keeps the AT's battery-backed memory; may be empty
 
@@ -127,6 +136,9 @@ std::vector<int> ramSizes(BiosVersion bios);
 // Clock choices in MHz that the BIOS accepts; empty if the machine only comes in
 // one speed. `maxMhz` is BiosInfo::maxMhz, or 0 for a custom BIOS.
 std::vector<int> cpuSpeeds(MachineType machine, int maxMhz);
+
+// The interrupts that a network card can use. The slots of an AT have more of them.
+std::vector<int> networkIrqs(bool at);
 
 struct ConfigIssue {
     bool fatal;

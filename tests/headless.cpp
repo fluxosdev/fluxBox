@@ -6,7 +6,8 @@
 //          --mda | --cga | --ega | --vga, --video-bios FILE, --drives N, --fda FILE, --fdb FILE, --protect,
 //          --drive-type 360|720|1200|1440 (both drives), --hd0 FILE, --hd1 FILE,
 //          --fpu (8087, 80287, 80387 or an 80486DX), --recompiler (for the 80386 and 80486), --mouse 1|2, --ps2-mouse,
-//          --serial 1|2 (nothing attached), --record 1|2=FILE, --sb PORT,IRQ (a Sound Blaster, such as 220,7), --cmos FILE
+//          --serial 1|2 (nothing attached), --record 1|2=FILE, --sb PORT,IRQ (a Sound Blaster, such as 220,7),
+//          --net PORT,IRQ (a network card, such as 300,10, with access to the host's network), --cmos FILE
 // Actions, run in order:
 //   wait=SECONDS          emulate for that long
 //   until=TEXT[@SECONDS]  run until TEXT is on screen; fail after SECONDS (60)
@@ -144,6 +145,12 @@ int main(int argc, char **argv)
             if (std::sscanf(value().c_str(), "%x,%d", &port, &config.soundBlaster.irq) != 2) fail(a + " needs PORT,IRQ");
             config.soundBlaster.port = int(port);
             config.soundBlaster.fitted = true;
+        }
+        else if (a == "--net") {
+            unsigned port = 0;
+            if (std::sscanf(value().c_str(), "%x,%d", &port, &config.network.irq) != 2) fail(a + " needs PORT,IRQ");
+            config.network.port = int(port);
+            config.network.fitted = true;
         }
         else if (a == "--ega") config.video = fb::VideoType::Ega;
         else if (a == "--vga") config.video = fb::VideoType::Vga;

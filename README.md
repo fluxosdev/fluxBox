@@ -25,9 +25,11 @@ Every machine can have:
 | Display | MDA or CGA, both driven by a 6845 stepped one character at a time, EGA with 256 KB on an Enhanced Color Display, or VGA with 256 KB |
 | Serial ports | COM1 and COM2 (8250), with a Microsoft serial mouse, a file that records the output, or nothing connected |
 | Sound card | Sound Blaster 1.0: digital sound by DMA, with ADPCM; the YM3812 (OPL2) of the AdLib; the Game Blaster's two SAA1099s |
+| Network card | NE2000, or NE1000 in the PC and XT, with access to the internet through the host |
 
 Not emulated: joysticks, MIDI and sound input, cassette storage, CGA snow, CGA composite colour, Super VGA modes and the
 breakpoint registers of the 386 and 486. Serial ports cannot be connected to the host's ports or to a network.
+The network card has no collisions, and no overflows: frames wait until there is room for them.
 
 ## ROM images
 
@@ -59,6 +61,8 @@ Atlas 286 0.91 is copyright Tony Atkins, under the MIT licence, in [third_party/
 SeaBIOS 1.16.3 is copyright Kevin O'Connor and contributors, under the GNU LGPL v3. fluxBox has a build of its own with
 a few changes for a board without PCI. The source, the changes and how to build it are in
 [third_party/seabios](third_party/seabios) and the `seabios` folder.
+libslirp 4.9.9 is copyright Danny Gasparovski and contributors, under the 3-clause BSD licence, in
+[third_party/libslirp](third_party/libslirp) and the `libslirp` folder.
 
 ## Using it
 
@@ -87,6 +91,28 @@ card's jumpers would set, and programs need to know them; many read `SET BLASTER
   2.0, Pro or 16 do not work with it. Its signal processor (DSP) reports version 1.05.
 - IRQ 7 is free on every machine. IRQ 5 belongs to the hard disk adapter of the PC and XT, IRQ 3 to COM2, and IRQ 2 to the
   EGA and VGA.
+
+### Network
+
+Tick the card under **Settings > Network**. Machines with 16-bit slots get an NE2000, the others its 8-bit version, the
+NE1000. Give the driver the same ports and interrupt, for example `NE2000 0x60 3 0x300` for the Crynwr packet driver.
+
+The card is connected through SLiRP, the same [libslirp](https://gitlab.freedesktop.org/slirp/libslirp) that 86Box and
+QEMU use. It needs no driver or administrator rights on your computer: it gives the machine a small network of its own
+and passes its connections on, like a home router.
+
+| Address | |
+| --- | --- |
+| 10.0.2.15 | The machine. DHCP and BOOTP hand it out; to set it by hand, use the netmask 255.255.255.0 |
+| 10.0.2.2 | The router. Connections to it reach your computer itself, as 127.0.0.1 |
+| 10.0.2.3 | The name server, which asks your computer's |
+
+- TCP and UDP work, over IPv4. `ping` works on Windows. On Linux, other computers only answer if your user may send pings
+  (`net.ipv4.ping_group_range`).
+- Nobody can connect to the machine from outside, so FTP programs have to use passive mode.
+- The machine can reach everything your computer can, including your local network and services that only listen on your
+  own computer. To run software that you do not trust, clear **Connect it to the internet through this computer (SLiRP)**.
+- IRQ 3 belongs to COM2 if the machine has it. On the 286, 386 and 486, IRQ 10 and 11 are free.
 
 ### Math coprocessor
 
@@ -142,7 +168,7 @@ machine and its disks can be moved.
 
 ## Building
 
-Requires CMake 3.21, a C++20 compiler and Qt 6.4 or later. Qt Multimedia is optional; without it there is no sound.
+Requires CMake 3.21, a C and C++20 compiler and Qt 6.4 or later. Qt Multimedia is optional; without it there is no sound.
 
 On Windows with [MSYS2](https://www.msys2.org), in the UCRT64 shell:
 
@@ -176,7 +202,8 @@ ctest --test-dir build -j 8
 
 The unit tests and the boot tests of Atlas 286 and SeaBIOS always run, as do the GLaBIOS floppy tests if NASM is
 installed. The `recompiler` tests run random programs on the 80386 and 80486 interpreter and the recompiler and compare the
-results. With the GNU tools, the `devices` tests start a disk that tries the PS/2 mouse, the keyboard and the Sound Blaster.
+results. The `network` tests use connections within your computer. With the GNU tools, the `devices` tests start a disk
+that tries the PS/2 mouse, the keyboard, the network card and the Sound Blaster.
 CMake options enable the rest:
 
 - `-DFLUXBOX_ROM_DIR=<folder>` boots every BIOS revision through its self test into BASIC and exercises the floppy

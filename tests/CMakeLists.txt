@@ -19,6 +19,13 @@ foreach(name typing declined-restart rejected-floppy cmos-file)
     set_tests_properties(window-${name} PROPERTIES TIMEOUT 60)
 endforeach()
 
+add_executable(network_test network_test.cpp)
+target_link_libraries(network_test PRIVATE fluxbox-core)
+foreach(name card link packets tcp closing)
+    add_test(NAME network-${name} COMMAND network_test ${name})
+    set_tests_properties(network-${name} PROPERTIES TIMEOUT 120)
+endforeach()
+
 add_executable(cpu_vectors cpu_vectors.cpp)
 target_link_libraries(cpu_vectors PRIVATE fluxbox-core)
 if(FLUXBOX_CPU_VECTORS)
@@ -90,11 +97,11 @@ add_seabios_test(no-floppy --386 --ram 4096 --drives 0)
 add_seabios_test(recompiler-1m-16mhz --386 --recompiler --ram 1024 --mhz 16)
 add_seabios_test(recompiler-64m-40mhz --386 --recompiler --ram 65536 --mhz 40 --fpu --drives 2)
 add_seabios_test(486sx --486 --ram 1024 --mhz 25 --ps2-mouse)
-add_seabios_test(486dx4 --486 --ram 65536 --mhz 100 --fpu --drives 2 --sb 220,5)
+add_seabios_test(486dx4 --486 --ram 65536 --mhz 100 --fpu --drives 2 --sb 220,5 --net 320,11)
 add_seabios_test(recompiler-486sx --486 --recompiler --ram 1024 --mhz 25 --ps2-mouse)
 add_seabios_test(recompiler-486dx4 --486 --recompiler --ram 65536 --mhz 100 --fpu --drives 2 --sb 220,5)
 
-# A disk that tries the PS/2 mouse, the 101-key keyboard and the Sound Blaster. It needs
+# A disk that tries the PS/2 mouse, the 101-key keyboard, the network card and the Sound Blaster. It needs
 # the GNU tools, but no linker.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_OBJCOPY AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
     set(devices ${CMAKE_CURRENT_BINARY_DIR}/devices_test)
@@ -105,9 +112,10 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_OBJCOPY AND CMAKE_SYSTEM_PROCE
     add_custom_target(devices_test_image ALL DEPENDS ${devices}.img)
     function(add_devices_test name)
         add_test(NAME devices-${name} COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/seabios
-            --vga --ps2-mouse --sb 220,7 --drive-type 1440 --fda ${devices}.img ${ARGN}
+            --vga --ps2-mouse --sb 220,7 --net 300,10 --drive-type 1440 --fda ${devices}.img ${ARGN}
             "until=MOUSE READY@20" mouse=5,-3,1 "until=MOUSE READY 09 05 03@5"
             "until=KEYS@5" key=148 key=57 "until=KEYS 48 E0 85 00@5"
+            "until=NET 00 00 1B 46 4C 58 ANSWER 01 44 52 55 0A 00 02 02@5"
             "until=SOUND AA 01 05 PLAYED@5" until=DONE@5 expect-sound)
         set_tests_properties(devices-${name} PROPERTIES TIMEOUT 120)
     endfunction()

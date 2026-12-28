@@ -1,6 +1,7 @@
 #include "machine.h"
 
 #include "ega.h"
+#include "slirp_network.h"
 #include "vga.h"
 
 #include <algorithm>
@@ -115,6 +116,15 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
     attachSerialPorts();
     if (config_.soundBlaster.fitted)
         sound_ = std::make_unique<SoundBlaster>(dma_);
+    if (config_.network.fitted) {
+        std::unique_ptr<SlirpNetwork> link;
+        if (config_.network.connected) {
+            link = std::make_unique<SlirpNetwork>();
+            if (!link->ok())
+                diskErrors_.push_back("The network does not work on this computer.");
+        }
+        network_ = std::make_unique<Ne2000>(at_, std::move(link));
+    }
     if (at_)
         attachAtHardDisks();
     else if (config_.hasHardDisk())
@@ -438,6 +448,8 @@ void Machine::reset()
         u.reset();
     if (sound_)
         sound_->reset();
+    if (network_)
+        network_->reset();
     video_->reset();
     std::fill(ram_.begin(), ram_.end(), uint8_t(0));
     pages_ = {};
@@ -618,6 +630,8 @@ int Machine::quietClocks() const
             quiet = std::min(quiet, uart_[i].quietClocks());
     if (sound_)
         quiet = std::min(quiet, sound_->quietClocks());
+    if (network_)
+        quiet = std::min(quiet, network_->quietClocks());
     // Of the timer's outputs, the board watches the first for interrupts and the second
     // for memory refresh. The speaker can wait.
     if (timer0Out_ != pit_.out(0) || timer1Out_ != pit_.out(1))
@@ -698,6 +712,8 @@ void Machine::tickDevices(int clocks, int videoClocks)
             uart_[i].tick(clocks);
     if (sound_)
         sound_->tick(clocks);
+    if (network_)
+        network_->tick(clocks);
     if (videoClocks)
         video_->tick(videoClocks);
     updateIrqs();
@@ -724,23 +740,28 @@ void Machine::updateFpu(int cpuClocks)
 void Machine::updateIrqs()
 {
     const int sound = sound_ && sound_->irq() ? config_.soundBlaster.irq : 0;
-    pic_.setLine(3, uart_[1].irq() || sound == 3);
-    pic_.setLine(4, uart_[0].irq());
+    const int network = network_ && network_->irq() ? config_.network.irq : 0;
+    const auto card = [=](int irq) { return sound == irq || network == irq; };
+    pic_.setLine(3, uart_[1].irq() || card(3));
+    pic_.setLine(4, uart_[0].irq() || card(4));
     pic_.setLine(6, fdc_.irq());
-    pic_.setLine(7, sound == 7);
+    pic_.setLine(7, card(7));
     if (!at_) {
         pic_.setLine(1, keyboard_.irq());
-        pic_.setLine(2, video_->irq() || sound == 2);
-        pic_.setLine(5, hdc_.irq() || sound == 5);
+        pic_.setLine(2, video_->irq() || card(2));
+        pic_.setLine(5, hdc_.irq() || card(5));
         return;
     }
     pic_.setLine(1, kbc_.irq());
-    pic_.setLine(5, sound == 5);
+    pic_.setLine(5, card(5));
     pic2_.setLine(0, cmos_.irq());
-    pic2_.setLine(1, video_->irq() || sound == 2);  // IRQ 9 stands in for the PC's IRQ 2
-    pic2_.setLine(4, kbc_.mouseIrq());
+    pic2_.setLine(1, video_->irq() || card(2));  // IRQ 9 stands in for the PC's IRQ 2
+    pic2_.setLine(2, card(10));
+    pic2_.setLine(3, card(11));
+    pic2_.setLine(4, kbc_.mouseIrq() || card(12));
     pic2_.setLine(5, fpuLatch_);
     pic2_.setLine(6, ata_.irq());
+    pic2_.setLine(7, card(15));
     pic_.setLine(2, pic2_.pending());
 }
 
@@ -1062,6 +1083,8 @@ uint8_t Machine::readCard(uint16_t port)
         return sound_->readFm(port & 1);
     if (ownsSound(port))
         return sound_->read(port & 0x0F);
+    if (ownsNetwork(port))
+        return network_->read(port % Ne2000::kPorts);
     for (size_t i = 0; i < uart_.size(); ++i)
         if (config_.serial[i].type != SerialType::None && (port & 0x3F8) == (i ? 0x2F8 : 0x3F8))
             return uart_[i].read(port & 7);
@@ -1098,6 +1121,10 @@ void Machine::writeCard(uint16_t port, uint8_t v)
     }
     if (ownsSound(port)) {
         sound_->write(port & 0x0F, v);
+        return;
+    }
+    if (ownsNetwork(port)) {
+        network_->write(port % Ne2000::kPorts, v);
         return;
     }
     for (size_t i = 0; i < uart_.size(); ++i)
@@ -1150,27 +1177,32 @@ void Machine::ioWrite(uint16_t port, uint8_t v)
     updateIrqs();
 }
 
-// The fixed disk's data register is the only 16-bit port.
+// The data ports of the fixed disk and of the NE2000 are the only 16-bit ones.
 uint16_t Machine::ioRead16(uint16_t port)
 {
-    if (!at_ || (port & 0x3FF) != 0x1F0)
+    const bool disk = isDiskData(port);
+    if (!disk && !isNetworkData(port))
         return CpuBus::ioRead16(port);
     beforePortAccess();
     waitStates_ += ioWait_ / 4;
-    const uint16_t v = ata_.readData();
+    const uint16_t v = disk ? ata_.readData() : network_->readWord();
     updateIrqs();
     return v;
 }
 
 void Machine::ioWrite16(uint16_t port, uint16_t value)
 {
-    if (!at_ || (port & 0x3FF) != 0x1F0) {
+    const bool disk = isDiskData(port);
+    if (!disk && !isNetworkData(port)) {
         CpuBus::ioWrite16(port, value);
         return;
     }
     beforePortAccess();
     waitStates_ += ioWait_ / 4;
-    ata_.writeData(value);
+    if (disk)
+        ata_.writeData(value);
+    else
+        network_->writeWord(value);
     updateIrqs();
 }
 

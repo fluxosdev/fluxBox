@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(fluxBox VERSION 0.1.2 LANGUAGES CXX)
+project(fluxBox VERSION 0.1.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,6 +15,24 @@ if(MSVC)
     add_compile_definitions(NOMINMAX)
 else()
     add_compile_options(-Wall -Wextra)
+endif()
+
+# libslirp, the network behind the network card, with a stand-in for GLib.
+file(GLOB slirp_sources CONFIGURE_DEPENDS third_party/libslirp/src/*.c)
+add_library(slirp STATIC ${slirp_sources})
+target_include_directories(slirp PUBLIC third_party/libslirp/src third_party/libslirp/glib)
+target_compile_definitions(slirp PUBLIC LIBSLIRP_STATIC PRIVATE BUILDING_LIBSLIRP)
+set_target_properties(slirp PROPERTIES C_STANDARD 11)
+if(MSVC)
+    target_compile_options(slirp PRIVATE /w /UNDEBUG)
+else()
+    # Its warnings are not ours to correct. Its assertions stay on, as in its own builds.
+    target_compile_options(slirp PRIVATE -w -UNDEBUG)
+endif()
+if(WIN32)
+    target_link_libraries(slirp PUBLIC ws2_32 iphlpapi)
+elseif(APPLE)
+    target_link_libraries(slirp PUBLIC resolv)
 endif()
 
 # The emulated hardware. No Qt here, so it can be tested on its own.
@@ -35,6 +53,7 @@ add_library(fluxbox-core STATIC
     src/core/kbc8042.cpp
     src/core/keyboard.cpp
     src/core/machine.cpp
+    src/core/ne2000.cpp
     src/core/opl2.cpp
     src/core/pic8259.cpp
     src/core/pit8253.cpp
@@ -43,12 +62,14 @@ add_library(fluxbox-core STATIC
     src/core/roms.cpp
     src/core/saa1099.cpp
     src/core/serial_devices.cpp
+    src/core/slirp_network.cpp
     src/core/sound_blaster.cpp
     src/core/uart8250.cpp
     src/core/vga.cpp
     src/core/video.cpp
 )
 target_include_directories(fluxbox-core PUBLIC src)
+target_link_libraries(fluxbox-core PRIVATE slirp)
 if(NOT MSVC)
     # Without any optimization the 286, 386 and 486 run slower than the real ones.
     target_compile_options(fluxbox-core PRIVATE $<$<CONFIG:Debug>:-Og>)
@@ -90,14 +111,19 @@ set_target_properties(fluxBox PROPERTIES AUTORCC ON)
 
 # Three open-source BIOSes ship next to the program: GLaBIOS (GPLv3) for the PC and
 # XT, Atlas 286 (MIT) for the 286 machines and SeaBIOS (LGPLv3) for the 386 and 486. The first
-# and the last have to travel with their licence texts and their source.
+# and the last have to travel with their licence texts and their source. libslirp, which is part of
+# the program, only needs its licence (BSD) there.
 set(glabios ${CMAKE_SOURCE_DIR}/third_party/glabios)
 set(atlas286 ${CMAKE_SOURCE_DIR}/third_party/atlas286)
 set(seabios ${CMAKE_SOURCE_DIR}/third_party/seabios)
+set(slirp_licence ${CMAKE_SOURCE_DIR}/third_party/libslirp/LICENSE ${CMAKE_SOURCE_DIR}/third_party/libslirp/COPYRIGHT
+    ${CMAKE_SOURCE_DIR}/third_party/libslirp/README.txt)
 add_custom_command(TARGET fluxBox POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${glabios} $<TARGET_FILE_DIR:fluxBox>/glabios
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${atlas286} $<TARGET_FILE_DIR:fluxBox>/atlas286
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${seabios} $<TARGET_FILE_DIR:fluxBox>/seabios
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:fluxBox>/libslirp
+    COMMAND ${CMAKE_COMMAND} -E copy ${slirp_licence} $<TARGET_FILE_DIR:fluxBox>/libslirp
     VERBATIM)
 
 # Windows packages: "cmake --build build --target portable" makes a zip, and
@@ -111,6 +137,8 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${glabios} ${files}/glabios
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${atlas286} ${files}/atlas286
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${seabios} ${files}/seabios
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${files}/libslirp
+        COMMAND ${CMAKE_COMMAND} -E copy ${slirp_licence} ${files}/libslirp
         COMMAND Qt6::windeployqt --no-translations --compiler-runtime ${files}/fluxBox.exe
         DEPENDS fluxBox
         VERBATIM)
@@ -149,8 +177,10 @@ include(GNUInstallDirs)
 install(TARGETS fluxBox)
 if(WIN32)
     install(DIRECTORY ${glabios} ${atlas286} ${seabios} DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(FILES ${slirp_licence} DESTINATION ${CMAKE_INSTALL_BINDIR}/libslirp)
 else()
     install(DIRECTORY ${glabios} ${atlas286} ${seabios} DESTINATION ${CMAKE_INSTALL_DATADIR}/fluxbox)
+    install(FILES ${slirp_licence} DESTINATION ${CMAKE_INSTALL_DATADIR}/fluxbox/libslirp)
 endif()
 qt_generate_deploy_app_script(TARGET fluxBox OUTPUT_SCRIPT deploy_script NO_UNSUPPORTED_PLATFORM_ERROR)
 install(SCRIPT ${deploy_script})

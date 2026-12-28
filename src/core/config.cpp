@@ -112,6 +112,31 @@ std::vector<int> cpuSpeeds(MachineType machine, int maxMhz)
     return speeds;
 }
 
+std::vector<int> networkIrqs(bool at)
+{
+    if (at)
+        return {2, 3, 4, 5, 7, 10, 11, 12, 15};
+    return {2, 3, 4, 5, 7};
+}
+
+namespace {
+// The part of the machine other than its sound and network cards that uses an interrupt, or null.
+const char *irqUser(const MachineConfig &c, int irq)
+{
+    if (irq == 4 && c.serial[0].type != SerialType::None)
+        return "COM1";
+    if (irq == 3 && c.serial[1].type != SerialType::None)
+        return "COM2";
+    if (irq == 5 && !c.isAt() && c.hasHardDisk())
+        return "the hard disk adapter";
+    if (irq == 2 && (c.video == VideoType::Ega || c.video == VideoType::Vga))
+        return "the display adapter";
+    if (irq == 12 && c.hasPs2Mouse())
+        return "the PS/2 mouse";
+    return nullptr;
+}
+} // namespace
+
 std::vector<ConfigIssue> validate(const MachineConfig &c)
 {
     std::vector<ConfigIssue> issues;
@@ -195,13 +220,24 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
             issues.push_back({true, "The Sound Blaster's ports start at 210h, 220h, 230h, 240h, 250h or 260h."});
         if (s.irq != 2 && s.irq != 3 && s.irq != 5 && s.irq != 7)
             issues.push_back({true, "The Sound Blaster can use IRQ 2, 3, 5 or 7."});
-        const char *other = s.irq == 3 && c.serial[1].type != SerialType::None ? "COM2"
-                            : s.irq == 5 && !c.isAt() && c.hasHardDisk() ? "the hard disk adapter"
-                            : s.irq == 2 && (c.video == VideoType::Ega || c.video == VideoType::Vga) ? "the display adapter"
-                                                                                                     : nullptr;
-        if (other)
+        if (const char *other = irqUser(c, s.irq))
             issues.push_back({false, "The Sound Blaster and " + std::string(other) + " both use IRQ "
                                          + std::to_string(s.irq) + ". Choose another one if either does not work."});
+    }
+
+    if (const NetworkCardConfig &n = c.network; n.fitted) {
+        const std::vector<int> irqs = networkIrqs(c.isAt());
+        if (n.port != 0x280 && n.port != 0x300 && n.port != 0x320 && n.port != 0x340 && n.port != 0x360)
+            issues.push_back({true, "The network card's ports start at 280h, 300h, 320h, 340h or 360h."});
+        else if (n.port == 0x320 && !c.isAt() && c.hasHardDisk())
+            issues.push_back({true, "The hard disk adapter also uses the ports from 320h on. Choose others for the network "
+                                    "card."});
+        if (std::find(irqs.begin(), irqs.end(), n.irq) == irqs.end())
+            issues.push_back({true, "The network card cannot use IRQ " + std::to_string(n.irq) + " in this machine."});
+        const char *other = c.soundBlaster.fitted && c.soundBlaster.irq == n.irq ? "the Sound Blaster" : irqUser(c, n.irq);
+        if (other)
+            issues.push_back({false, "The network card and " + std::string(other) + " both use IRQ " + std::to_string(n.irq)
+                                         + ". Choose another one if either does not work."});
     }
     return issues;
 }
@@ -218,12 +254,17 @@ bool sameHardware(const MachineConfig &a, const MachineConfig &b)
     auto sameSound = [](const SoundBlasterConfig &x, const SoundBlasterConfig &y) {
         return x.fitted == y.fitted && (!x.fitted || (x.port == y.port && x.irq == y.irq));
     };
+    auto sameNetwork = [](const NetworkCardConfig &x, const NetworkCardConfig &y) {
+        return x.fitted == y.fitted
+               && (!x.fitted || (x.port == y.port && x.irq == y.irq && x.connected == y.connected));
+    };
     return a.machine == b.machine && a.bios == b.bios && a.customBios == b.customBios && a.ramKb == b.ramKb
            && a.cpuMhz == b.cpuMhz && a.fpu == b.fpu
            && (a.recompiler == b.recompiler || !a.is32Bit()) && a.video == b.video && a.customVideoBios == b.customVideoBios
            && a.floppyDrives == b.floppyDrives && a.floppyType(0) == b.floppyType(0)
            && a.floppyType(1) == b.floppyType(1) && a.romDirectory == b.romDirectory
            && a.hasPs2Mouse() == b.hasPs2Mouse() && sameSound(a.soundBlaster, b.soundBlaster)
+           && sameNetwork(a.network, b.network)
            && samePort(a.serial[0], b.serial[0]) && samePort(a.serial[1], b.serial[1])
            && sameDisk(a.hardDisks[0], b.hardDisks[0]) && sameDisk(a.hardDisks[1], b.hardDisks[1]);
 }

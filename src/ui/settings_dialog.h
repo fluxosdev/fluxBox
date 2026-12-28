@@ -46,19 +46,22 @@ private:
     QWidget *createDisksPage();
     QWidget *createPortsPage();
     QWidget *createSoundPage();
+    QWidget *createNetworkPage();
     QWidget *createRomsPage();
     QWidget *pathRow(QLineEdit *edit, const QString &title, const QString &filter, bool folder = false,
                      QWidget *extra = nullptr, bool save = false);
     void fillBiosList(fb::BiosVersion preferred);
     void fillRamList(int preferredKb);
     void fillCpuList(int preferredMhz);
+    void fillNetworkIrqList(int preferred);
     void refresh(bool rescanRoms = false);
 
     fb::MachineType machine() const;
     fb::BiosVersion bios() const;
 
-    QComboBox *machine_, *bios_, *cpu_, *ram_, *video_, *phosphor_, *speed_, *floppyCount_, *soundPort_, *soundIrq_;
-    QCheckBox *fpu_, *recompiler_, *ps2Mouse_, *soundBlaster_;
+    QComboBox *machine_, *bios_, *cpu_, *ram_, *video_, *phosphor_, *speed_, *floppyCount_, *soundPort_, *soundIrq_,
+        *networkPort_, *networkIrq_;
+    QCheckBox *fpu_, *recompiler_, *ps2Mouse_, *soundBlaster_, *network_, *networkConnected_;
     QLineEdit *customBios_, *customVideoBios_, *romFolder_;
     std::filesystem::path searchedFolder_;  // the ROM folder without what is still being typed
     std::array<FloppyRow, 2> floppies_;

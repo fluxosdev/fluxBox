@@ -1,6 +1,6 @@
 # A boot sector and what it loads, for SeaBIOS on the 486: the processor's identity, the
-# PS/2 mouse through the BIOS, two keys of the 101-key keyboard, and the Sound Blaster at
-# 220h with IRQ 7 and DMA channel 1. Prints what it finds; see devices_test in CMakeLists.txt.
+# PS/2 mouse through the BIOS, two keys of the 101-key keyboard, the NE2000 at 300h with IRQ 10,
+# and the Sound Blaster at 220h with IRQ 7 and DMA channel 1. Prints what it finds; see devices_test in CMakeLists.txt.
 #
 # For the GNU assembler. Every address is written as a distance from `start`, so that the
 # code needs no linker.
@@ -25,7 +25,7 @@ start:
     mov sp, 0x7000
     sti
     cld
-    mov ax, 0x0203              # the other sectors
+    mov ax, 0x0204              # the other sectors
     mov bx, base + 512
     mov cx, 0x0002
     xor dh, dh
@@ -122,6 +122,78 @@ more:
     call hex
     loop 1b
 
+    # The network card: its address, and then that of the router, which answers to ARP.
+    print t_net
+    mov dx, 0x31F
+    in al, dx
+    mov word ptr [0x72 * 4], base + network - start
+    mov word ptr [0x72 * 4 + 2], 0
+    in al, 0xA1
+    and al, 0xFB
+    out 0xA1, al
+    in al, 0x21
+    and al, 0xFB
+    out 0x21, al
+    at si, card
+    call setup
+    mov al, 0x0A                # read the PROM, a word for each byte
+    call transfer
+    .word 0, 12
+    mov cx, 6
+    at di, own
+1:  in ax, dx
+    stosb
+    call hex
+    loop 1b
+    at si, own                  # which goes into the frame, twice, and the registers of page 1
+    at di, request + 6
+    mov cx, 3
+    rep movsw
+    at si, own
+    at di, request + 22
+    mov cx, 3
+    rep movsw
+    mov dx, 0x300
+    mov al, 0x61
+    out dx, al
+    at si, own
+    mov cx, 6
+1:  inc dx
+    lodsb
+    out dx, al
+    loop 1b
+    inc dx
+    mov al, 0x47
+    out dx, al
+    mov al, 0x12                # the frame to 4000h, 32 bits at a time
+    call transfer
+    .word 0x4000, 60
+    at si, request
+    mov cx, 15
+    rep outsd
+    at si, go
+    call setup
+1:  hlt
+    cmp byte ptr [base + arrived - start], 0
+    je 1b
+    mov al, 0x0A                # its header, and the sender
+    call transfer
+    .word 0x4700, 16
+    at di, answer
+    mov cx, 8
+    rep insw
+    print t_from
+    at si, answer
+    mov al, [si]
+    call hex
+    mov al, [si + 2]
+    call hex
+    mov cx, 6
+    add si, 10
+1:  lodsb
+    call hex
+    loop 1b
+
     # The Sound Blaster.
     print t_sound
     mov dx, 0x226
@@ -190,6 +262,34 @@ more:
     print t_done
     jmp stop
 
+setup:                          # pairs of a register of the network card and a value
+    mov dh, 3
+1:  lodsb
+    cmp al, 0xFF
+    je 2f
+    mov dl, al
+    lodsb
+    out dx, al
+    jmp 1b
+2:  ret
+transfer:                       # starts command AL with the address and size after the call
+    pop si
+    push ax
+    mov dx, 0x300
+    mov al, 0x22                # the registers of page 0
+    out dx, al
+    mov dl, 8
+    mov cx, 4
+1:  lodsb
+    out dx, al
+    inc dx
+    loop 1b
+    mov dl, 0
+    pop ax
+    out dx, al
+    mov dl, 0x10
+    jmp si
+
 failed:
     print t_failed
     jmp stop
@@ -211,6 +311,22 @@ receive:
     mov dl, 0x2A
     in al, dx
     ret
+
+network:                        # IRQ 10
+    push ax
+    push dx
+    mov dx, 0x307
+    in al, dx
+    out dx, al
+    test al, 1
+    jz 1f
+    mov byte ptr cs:[base + arrived - start], 1
+1:  mov al, 0x20
+    out 0xA0, al
+    out 0x20, al
+    pop dx
+    pop ax
+    iret
 
 sound:                          # IRQ 7
     push ax
@@ -241,7 +357,15 @@ mouse:                          # the BIOS has pushed the status, X, Y and a zer
 
 moved:   .byte 0
 played:  .byte 0
+arrived: .byte 0
 status:  .byte 0, 0, 0
+card:    .byte 0, 0x21, 14, 0x49, 12, 4, 13, 0, 1, 0x46, 2, 0x80, 3, 0x46, 4, 0x40, 5, 60, 6, 0, 7, 0xFF, 15, 3, 0, 0x22, 0xFF
+go:      .byte 7, 0xFF, 0, 0x26, 0xFF
+own:     .fill 6, 1, 0
+answer:  .fill 16, 1, 0
+request: .byte 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 8, 6     # who has 10.0.2.2?
+         .byte 0, 1, 8, 0, 6, 4, 0, 1, 0, 0, 0, 0, 0, 0, 10, 0, 2, 15, 0, 0, 0, 0, 0, 0, 10, 0, 2, 2
+         .fill 18, 1, 0
 playing: .byte 0x40, 156, 0xD1, 0x14, 0xFF, 0x00
 tone:    .byte 0x20, 0x21, 0x40, 0x3F, 0x23, 0x21, 0x43, 0x00, 0x63, 0xF0, 0x83, 0x0F, 0xA0, 0x44, 0xB0, 0x32
 t_cpu:    .asciz "\r\nCPU "
@@ -249,8 +373,10 @@ vendor:   .fill 13, 1, 0
 t_mouse:  .asciz "\r\nMOUSE"
 t_ready:  .asciz " READY"
 t_keys:   .asciz "\r\nKEYS"
+t_net:    .asciz "\r\nNET"
+t_from:   .asciz " ANSWER"
 t_sound:  .asciz "\r\nSOUND"
 t_played: .asciz " PLAYED"
 t_done:   .asciz "\r\nDONE"
 t_failed: .asciz " FAILED"
-    .org 2048
+    .org 2560

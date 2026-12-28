@@ -13,6 +13,7 @@
 #include "hdc_xebec.h"
 #include "kbc8042.h"
 #include "keyboard.h"
+#include "ne2000.h"
 #include "pic8259.h"
 #include "pit8253.h"
 #include "roms.h"
@@ -135,6 +136,13 @@ private:
     void writeCard(uint16_t port, uint8_t v);
     bool ownsFm(uint16_t port) const { return sound_ && (port & 0x3FE) == 0x388; }
     bool ownsSound(uint16_t port) const { return sound_ && (port & 0x3F0) == config_.soundBlaster.port; }
+    bool ownsNetwork(uint16_t port) const { return network_ && (port & 0x3E0) == config_.network.port; }
+    // The ports that move a whole word at once.
+    bool isDiskData(uint16_t port) const { return at_ && (port & 0x3FF) == 0x1F0; }
+    bool isNetworkData(uint16_t port) const
+    {
+        return at_ && ownsNetwork(port) && network_->takesWords(port % Ne2000::kPorts);
+    }
 
     MachineConfig config_;
     SystemRoms roms_;
@@ -161,6 +169,7 @@ private:
     Speaker speaker_;
     std::unique_ptr<SoundBlaster> sound_;       // null if there is none
     std::vector<int16_t> beeps_, music_;        // not mixed yet
+    std::unique_ptr<Ne2000> network_;           // null if there is none
     Fdc765 fdc_;
     HdcXebec hdc_;
     HdcAta ata_;
