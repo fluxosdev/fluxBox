@@ -178,6 +178,7 @@ void SoundBlaster::unpack()
         packed_ = uint8_t(packed_ << 2);
     }
     --packedLeft_;
+    stepSize_ = std::min(stepSize_, last);  // a transfer in another format may have left a larger one
     const int size = sample & ((1 << bits) - 1), unit = format_ == Format::TwoSix ? twoSixUnits[stepSize_] : 1 << stepSize_;
     const int change = size * unit + unit / 2;
     level_ = uint8_t(std::clamp(level_ + (sample >> bits ? -change : change), 0, 255));

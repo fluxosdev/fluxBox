@@ -1277,7 +1277,9 @@ void Cpu286::stringOp(uint8_t op)
     }
 
     // The index registers and CX move as each access is issued, so a fault
-    // leaves them already advanced.
+    // leaves them already advanced. The privilege for ports is checked before that.
+    if ((op & 0xFC) == 0x6C)
+        needIopl();
     keepOnFault_ = 1u << SI | 1u << DI | 1u << CX;
     const uint16_t count = s.regs[CX];
     auto counted = [&](int by) { if (repeating) s.regs[CX] = uint16_t(count - by); };

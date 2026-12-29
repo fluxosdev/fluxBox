@@ -2253,7 +2253,8 @@ void Recompiler386::unmapped(const C::TlbEntry &e)
 {
     for (auto &level : cpu_.gen_.tlb) {
         C::FastTlbEntry &f = level[size_t(&e - cpu_.tlb_.data())];
-        f.readPage = f.writePage = C::kNoPage;
+        if (e.page == C::kNoPage)
+            f.readPage = f.writePage = C::kNoPage;
     }
     nextGeneration();
 }

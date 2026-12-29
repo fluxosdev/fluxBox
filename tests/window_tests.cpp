@@ -3,6 +3,7 @@
 #include "core/disk_image.h"
 #include "ui/config_file.h"
 #include "ui/main_window.h"
+#include "ui/screen_widget.h"
 
 #include <QAction>
 #include <QApplication>
@@ -313,6 +314,74 @@ void testRejectedFloppy(const QDir &dir)
         CHECK(shows(window, "(empty)"));
 }
 
+// The disks in the drives belong to the configuration, so changing them is a change of it.
+void testSavedFloppy(const QDir &dir)
+{
+    const QString file = dir.filePath("saved.fluxbox"), image = disk(dir, "saved.img", {40, 2, 9});
+    auto saved = [&] {
+        EmulatorConfig c;
+        QString error;
+        CHECK(loadConfig(file, c, error));
+        return c.machine.floppies[0];
+    };
+    for (bool on : {true, false}) {
+        MainWindow window;
+        if (!start(window, file, machine(fb::MachineType::XtClone, "glabios")))
+            return;
+        if (!on)
+            window.powerOff();
+        QAction *const insert = driveA(window)->actions().value(0), *const eject = driveA(window)->actions().value(1),
+                *const protect = driveA(window)->actions().value(2);
+        CHECK(!window.isWindowModified());
+        {
+            const Answers answers{choose(image)};
+            insert->trigger();
+        }
+        CHECK(shows(window, "saved.img") && window.isWindowModified());
+        trigger(window, "&Save");
+        CHECK(!window.isWindowModified() && fromPath(saved().image) == image);
+        {
+            const Answers answers{choose(image)};  // the same again
+            insert->trigger();
+        }
+        CHECK(!window.isWindowModified());
+        protect->trigger();
+        CHECK(window.isWindowModified());
+        trigger(window, "&Save");
+        CHECK(saved().writeProtect);
+        eject->trigger();
+        CHECK(shows(window, "(empty)") && window.isWindowModified());
+        const Answers answers{press(QMessageBox::Save)};
+        window.close();
+        CHECK(saved().image.empty() && saved().writeProtect);
+    }
+}
+
+// A disk dropped on the picture goes into drive A, if there is one.
+void testDroppedFloppy(const QDir &dir)
+{
+    const QString image = disk(dir, "dropped.img", {40, 2, 9});
+    for (int drives : {1, 0}) {
+        for (bool on : {true, false}) {
+            EmulatorConfig c = machine(fb::MachineType::Generic286, "atlas286");
+            c.machine.floppyDrives = drives;
+            MainWindow window;
+            if (!start(window, dir.filePath("dropped.fluxbox"), c))
+                return;
+            if (!on)
+                window.powerOff();
+            if (drives) {
+                emit window.screen()->fileDropped(image);
+                CHECK(shows(window, "dropped.img"));
+            } else {
+                const Answers answers{press(QMessageBox::Ok)};
+                emit window.screen()->fileDropped(image);
+                CHECK(shows(window, "(empty)") && !window.isWindowModified());
+            }
+        }
+    }
+}
+
 // The CMOS memory goes with the name the configuration has in the end.
 void testCmosFile(const QDir &dir)
 {
@@ -362,7 +431,8 @@ int main(int argc, char **argv)
     QApplication::setApplicationName("window_tests");
     const std::pair<const char *, void (*)(const QDir &)> tests[] = {
         {"typing", testTyping}, {"declined-restart", testDeclinedRestart},
-        {"rejected-floppy", testRejectedFloppy}, {"cmos-file", testCmosFile},
+        {"rejected-floppy", testRejectedFloppy}, {"saved-floppy", testSavedFloppy},
+        {"dropped-floppy", testDroppedFloppy}, {"cmos-file", testCmosFile},
     };
     bool found = false;
     for (const auto &[name, test] : tests) {

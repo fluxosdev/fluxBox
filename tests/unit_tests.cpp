@@ -532,13 +532,15 @@ void testFpu387()
 // One megabyte of memory and nothing else.
 struct RamBus : fb::CpuBus {
     std::vector<uint8_t> ram = std::vector<uint8_t>(0x100000);
-    int portReads = 0;
+    int portReads = 0, portWrites = 0;
+    bool direct = false;  // the processor may keep pointers to pages
     uint8_t memRead(uint32_t a) override { return ram[a & 0xFFFFF]; }
     void memWrite(uint32_t a, uint8_t v) override { ram[a & 0xFFFFF] = v; }
     uint8_t ioRead(uint16_t) override { ++portReads; return 0xFF; }
-    void ioWrite(uint16_t, uint8_t) override {}
+    void ioWrite(uint16_t, uint8_t) override { ++portWrites; }
     bool interruptPending() override { return false; }
     uint8_t interruptAcknowledge() override { return 0; }
+    uint8_t *directPage(uint32_t a, bool) override { return direct ? &ram[a & 0xFF000] : nullptr; }
     int word(uint32_t a) const { return ram[a] | ram[a + 1] << 8; }
     void load(uint32_t a, std::initializer_list<uint8_t> code) { std::copy(code.begin(), code.end(), ram.begin() + a); }
 };
@@ -635,6 +637,103 @@ void testLoadAll()
         cpu.step();
         CHECK(cpu.s.msw == (0xFFF0 | msw));
         CHECK(cpu.s.ip == 0x1234 && cpu.s.regs[Cpu286::AX] == 0x5678 && cpu.s.seg[Cpu286::CS].base == 0x20000);
+    }
+}
+
+// Ports that the I/O privilege level forbids are not touched, and the handler finds SI,
+// DI and CX as they were, so that it can carry out the instruction or start it again.
+void testStringPrivilege()
+{
+    using fb::Cpu286;
+    struct { std::initializer_list<uint8_t> code; int wide, repeated; bool in; } const cases[] = {
+        {{0x6C, 0xF4}, 0, 0, true},  {{0xF3, 0x6D, 0xF4}, 1, 1, true},
+        {{0x6E, 0xF4}, 0, 0, false}, {{0xF3, 0x6F, 0xF4}, 1, 1, false},
+    };
+    for (const auto &c : cases) {
+        for (bool allowed : {false, true}) {
+            RamBus bus;
+            Cpu286 cpu(bus);
+            bus.load(0x708, {0xFF, 0xFF, 0, 0, 0, 0x9B, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0x93, 0, 0});  // for level 0
+            bus.load(0x602, {0x00, 0x70, 0x10, 0});                      // SP0 and SS0
+            bus.load(0x800 + 13 * 8, {0x00, 0x10, 0x08, 0, 0, 0x86, 0, 0});
+            bus.ram[0x1000] = 0xF4;
+            bus.load(0x4000, c.code);
+            Cpu286::State &s = cpu.s;
+            s.gdt = {0x700, 0x17};
+            s.idt = {0x800, 0xFF};
+            s.tr = {0x18, 0x600, 43, 0x83};
+            s.msw |= Cpu286::PE;
+            s.cpl = 3;
+            s.flags = uint16_t(Cpu286::AlwaysSet | (allowed ? 0x3000 : 0));
+            s.seg[Cpu286::CS] = {0x0B, 0, 0xFFFF, 0xFB};
+            for (int seg : {int(Cpu286::DS), int(Cpu286::ES), int(Cpu286::SS)})
+                s.seg[seg] = {0x13, 0, 0xFFFF, 0xF3};
+            s.ip = 0x4000;
+            s.regs[Cpu286::SP] = 0x8000;
+            s.regs[Cpu286::SI] = 0x5000;
+            s.regs[Cpu286::DI] = 0x6000;
+            s.regs[Cpu286::CX] = 8;
+            // Without the privilege for the ports there is a fault, and with it for the HLT.
+            for (int i = 0; i < 20 && !cpu.halted(); ++i)
+                cpu.step();
+            const int moved = !allowed ? 0 : (c.repeated ? 8 : 1) * (c.wide ? 2 : 1);
+            CHECK(cpu.halted() && s.ip == 0x1001 && bus.word(s.regs[Cpu286::SP]) == 0);
+            CHECK(bus.word(uint32_t(s.regs[Cpu286::SP]) + 2) == 0x4000 + (allowed ? 1 + c.repeated : 0));
+            CHECK(s.regs[Cpu286::SI] == 0x5000 + (c.in ? 0 : moved) && s.regs[Cpu286::DI] == 0x6000 + (c.in ? moved : 0));
+            CHECK(s.regs[Cpu286::CX] == (allowed && c.repeated ? 0 : 8));
+            CHECK((c.in ? bus.portReads : bus.portWrites) == moved && (c.in ? bus.portWrites : bus.portReads) == 0);
+        }
+    }
+}
+
+// INVLPG must also work for a page that has lost its place in the translation cache to
+// another one: nothing that ran there before may run again, nor the rest of the page that
+// the instruction itself is in.
+void testInvalidatedCode()
+{
+    using fb::Cpu386;
+    for (int bits = 0; bits < 8; ++bits) {
+        const bool recompile = bits & 1, evicted = bits & 2, own = bits & 4;
+        RamBus bus;
+        bus.direct = true;
+        Cpu386 cpu(bus);
+        cpu.become486(0x0435);
+        cpu.reset();
+        if (recompile && !(Cpu386::canRecompile() && cpu.enableRecompiler()))
+            continue;
+        // Everything is mapped where it is, up to the pages at 200000h that are all the same.
+        bus.load(0x2000, {0x07, 0x30, 0, 0});
+        for (uint32_t page = 0; page < 1024; ++page) {
+            const uint32_t to = page < 0x100 ? page << 4 : 0x300;
+            bus.load(0x3000 + page * 4, {0x07, uint8_t(to), uint8_t(to >> 8), 0});
+        }
+        const uint8_t other = evicted ? 0x40 : 0x50;  // page 204h has the same place as page 4
+        if (own) {
+            // MOV AL,[204000]; page 4 becomes page 8; INVLPG [4000]; JMP $+2; MOV BL,1 or 2; HLT
+            for (uint32_t at : {0x4000u, 0x8000u})
+                bus.load(at, {0xA0, 0, other, 0x20, 0, 0xC7, 0x05, 0x10, 0x30, 0, 0, 0x07, 0x80, 0, 0,
+                              0x0F, 0x01, 0x3D, 0, 0x40, 0, 0, 0xEB, 0, 0xB3, uint8_t(at >> 14), 0xF4});
+        } else {
+            for (uint32_t at : {0x4000u, 0x8000u})
+                bus.load(at, {0xB3, uint8_t(at >> 14), 0xC3});  // MOV BL,1 or 2; RET
+            // Calls it 50 times, does the same as above, and calls it 50 times more.
+            bus.load(0xA000, {0xBF, 2, 0, 0, 0, 0xB9, 50, 0, 0, 0, 0xFF, 0xD6, 0xE2, 0xFC, 0x4F, 0x75, 0x01, 0xF4,
+                              0xA0, 0, other, 0x20, 0, 0xC7, 0x05, 0x10, 0x30, 0, 0, 0x07, 0x80, 0, 0,
+                              0x0F, 0x01, 0x3D, 0, 0x40, 0, 0, 0xEB, 0xDB});
+        }
+        Cpu386::State &s = cpu.s;
+        s.cr3 = 0x2000;
+        s.cr0 |= Cpu386::PE | Cpu386::PG;
+        for (int seg = Cpu386::ES; seg <= Cpu386::GS; ++seg)
+            s.seg[seg] = {0x10, 0x93, true, 0, 0xFFFFFFFF};
+        s.seg[Cpu386::CS] = {0x08, 0x9B, true, 0, 0xFFFFFFFF};
+        s.regs[Cpu386::ESI] = 0x4000;
+        s.regs[Cpu386::ESP] = 0x18000;
+        s.eip = own ? 0x4000 : 0xA000;
+        cpu.flushTlb();
+        for (int i = 0; i < 10000 && !cpu.halted(); ++i)
+            recompile ? cpu.run(100) : cpu.step();
+        CHECK(cpu.halted() && (s.regs[Cpu386::EBX] & 0xFF) == 2);
     }
 }
 
@@ -1082,6 +1181,26 @@ void testSoundBlaster()
         plain.send({0x40, 256 - 200, 0xD1, 0x14, int(f.samples.size()) - 1, 0});
         CHECK(packed.clocksToIrq(50000) == plain.clocksToIrq(50000));
         CHECK(packed.card.take() == plain.card.take());
+    }
+    {
+        // Without a reference byte, the size of the steps stays from one transfer to the next.
+        // 2-bit samples end with steps that are larger than any of the 2.6-bit ones.
+        SoundRig packed, plain;
+        const std::pair<int, std::vector<uint8_t>> transfers[] = {{0x17, {0x80, 0x5D, 0xDD}}, {0x76, {0x40}}};
+        const std::vector<uint8_t> samples[] = {{0x80, 0x81, 0x84, 0x7E, 0x8A, 0x72, 0xA2, 0x72, 0xA2}, {0xBB, 0xC0, 0xC4}};
+        for (SoundRig *r : {&packed, &plain})
+            r->send({0x40, 256 - 200, 0xD1});
+        for (size_t i = 0; i < 2; ++i) {
+            const auto &[command, data] = transfers[i];
+            packed.prepare(data);
+            packed.send({command, int(data.size()) - 1, 0});
+            plain.prepare(samples[i]);
+            plain.send({0x14, int(samples[i].size()) - 1, 0});
+            CHECK(packed.clocksToIrq(50000) == plain.clocksToIrq(50000));
+            CHECK(packed.card.take() == plain.card.take());
+            packed.card.read(0xE);
+            plain.card.read(0xE);
+        }
     }
     {
         // How programs find an AdLib: its first timer, started at its shortest time.
@@ -2200,6 +2319,8 @@ int main(int argc, char **argv)
     testFpu387();
     testCoprocessorBus();
     testLoadAll();
+    testStringPrivilege();
+    testInvalidatedCode();
     test486();
     testPaging();
     testKeyboardController();

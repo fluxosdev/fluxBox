@@ -142,10 +142,11 @@ void Cpu386::flushTlb()
 // INVLPG
 void Cpu386::flushPage(uint32_t linear)
 {
+    // Even if another page has taken its entry, the page may still be known as the one
+    // instructions come from, and to the recompiler.
     TlbEntry &e = tlb_[(linear >> 12) % kTlbSize];
-    if (e.page != (linear & kPageMask))
-        return;
-    e.page = kNoPage;
+    if (e.page == (linear & kPageMask))
+        e.page = kNoPage;
     codePage_ = 1;
     if (recompiler_)
         recompiler_->unmapped(e);

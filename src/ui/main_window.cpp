@@ -593,6 +593,11 @@ void MainWindow::insertFloppy(int drive)
 // False, after telling the user why, if the image does not go into the drive.
 bool MainWindow::insertFloppyImage(int drive, const QString &file, bool writeProtect)
 {
+    if (drive >= shownMachine().floppyDrives) {
+        QMessageBox::warning(this, tr("Insert Floppy"),
+                             tr("This machine has no floppy drive. Configuration > Settings > Disks can add one."));
+        return false;
+    }
     // Open it here first so that a bad image is reported straight away.
     std::string error;
     if (!fb::DiskImage::openFloppy(toPath(file), true, error, shownMachine().floppyType(drive))) {
@@ -624,13 +629,16 @@ void MainWindow::ejectFloppy(int drive)
 void MainWindow::setFloppy(int drive, const std::filesystem::path &image, bool writeProtect)
 {
     auto note = [&](fb::MachineConfig &m) {
-        m.floppies[size_t(drive)].image = image;
-        m.floppies[size_t(drive)].writeProtect = writeProtect;
+        fb::FloppyConfig &disk = m.floppies[size_t(drive)];
+        const bool changes = disk.image != image || disk.writeProtect != writeProtect;
+        disk.image = image;
+        disk.writeProtect = writeProtect;
+        return changes;
     };
-    if (!thread_ || !driveChanges(running_, config_.machine, drive))
-        note(config_.machine);
     if (thread_)
         note(running_);
+    if ((!thread_ || !driveChanges(running_, config_.machine, drive)) && note(config_.machine))
+        setModified(true);
 }
 
 void MainWindow::setWriteProtect(int drive, bool on)

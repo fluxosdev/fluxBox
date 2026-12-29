@@ -60,7 +60,7 @@ public:
 
     void flush();     // forgets all translations
     void unmapped();  // the translation cache was emptied
-    void unmapped(const Cpu386::TlbEntry &e);
+    void unmapped(const Cpu386::TlbEntry &e);  // a page has gone whose place this is, or was
     void mapped(Cpu386::TlbEntry &e);
     void written(Cpu386::CodePage &page, uint32_t offset, uint32_t size);
     void written(const uint8_t *page, uint32_t offset);
