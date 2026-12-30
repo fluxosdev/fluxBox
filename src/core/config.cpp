@@ -133,6 +133,8 @@ const char *irqUser(const MachineConfig &c, int irq)
         return "the display adapter";
     if (irq == 12 && c.hasPs2Mouse())
         return "the PS/2 mouse";
+    if (irq == 15 && c.hasCdrom())
+        return "the CD-ROM drive";
     return nullptr;
 }
 } // namespace
@@ -232,6 +234,8 @@ std::vector<ConfigIssue> validate(const MachineConfig &c)
         else if (n.port == 0x320 && !c.isAt() && c.hasHardDisk())
             issues.push_back({true, "The hard disk adapter also uses the ports from 320h on. Choose others for the network "
                                     "card."});
+        else if (n.port == 0x360 && c.hasCdrom())
+            issues.push_back({true, "The CD-ROM drive also uses port 376h. Choose other ports for the network card."});
         if (std::find(irqs.begin(), irqs.end(), n.irq) == irqs.end())
             issues.push_back({true, "The network card cannot use IRQ " + std::to_string(n.irq) + " in this machine."});
         const char *other = c.soundBlaster.fitted && c.soundBlaster.irq == n.irq ? "the Sound Blaster" : irqUser(c, n.irq);
@@ -263,7 +267,7 @@ bool sameHardware(const MachineConfig &a, const MachineConfig &b)
            && (a.recompiler == b.recompiler || !a.is32Bit()) && a.video == b.video && a.customVideoBios == b.customVideoBios
            && a.floppyDrives == b.floppyDrives && a.floppyType(0) == b.floppyType(0)
            && a.floppyType(1) == b.floppyType(1) && a.romDirectory == b.romDirectory
-           && a.hasPs2Mouse() == b.hasPs2Mouse() && sameSound(a.soundBlaster, b.soundBlaster)
+           && a.hasPs2Mouse() == b.hasPs2Mouse() && a.hasCdrom() == b.hasCdrom() && sameSound(a.soundBlaster, b.soundBlaster)
            && sameNetwork(a.network, b.network)
            && samePort(a.serial[0], b.serial[0]) && samePort(a.serial[1], b.serial[1])
            && sameDisk(a.hardDisks[0], b.hardDisks[0]) && sameDisk(a.hardDisks[1], b.hardDisks[1]);

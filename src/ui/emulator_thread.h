@@ -39,7 +39,7 @@ signals:
     void frameReady();
     // Once a second: achieved speed relative to a real machine.
     void speedMeasured(double percent);
-    // Bits 0-1: floppy A/B, bit 2: hard disk, active since the last signal.
+    // Bits 0-1: floppy A/B, bit 2: hard disk, bit 3: CD-ROM, active since the last signal.
     void diskActivity(int drives);
 
 protected:

@@ -37,6 +37,8 @@ endif()
 
 # The emulated hardware. No Qt here, so it can be tested on its own.
 add_library(fluxbox-core STATIC
+    src/core/cd_image.cpp
+    src/core/cdrom_atapi.cpp
     src/core/cmos_rtc.cpp
     src/core/config.cpp
     src/core/cpu286.cpp

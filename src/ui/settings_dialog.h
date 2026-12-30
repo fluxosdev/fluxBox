@@ -61,8 +61,8 @@ private:
 
     QComboBox *machine_, *bios_, *cpu_, *ram_, *video_, *phosphor_, *speed_, *floppyCount_, *soundPort_, *soundIrq_,
         *networkPort_, *networkIrq_;
-    QCheckBox *fpu_, *recompiler_, *ps2Mouse_, *soundBlaster_, *network_, *networkConnected_;
-    QLineEdit *customBios_, *customVideoBios_, *romFolder_;
+    QCheckBox *fpu_, *recompiler_, *ps2Mouse_, *soundBlaster_, *network_, *networkConnected_, *cdrom_;
+    QLineEdit *customBios_, *customVideoBios_, *romFolder_, *cdImage_;
     std::filesystem::path searchedFolder_;  // the ROM folder without what is still being typed
     std::array<FloppyRow, 2> floppies_;
     std::array<HardDiskRow, 2> hardDisks_;

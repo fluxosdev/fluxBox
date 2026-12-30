@@ -2,6 +2,7 @@
 #pragma once
 
 #include "config.h"
+#include "cdrom_atapi.h"
 #include "cmos_rtc.h"
 #include "cpu286.h"
 #include "cpu386.h"
@@ -60,6 +61,10 @@ public:
     void ejectFloppy(int drive) { fdc_.eject(drive); }
     const DiskImage *floppy(int drive) const { return fdc_.image(drive); }
     const DiskImage *hardDisk(int drive) const { return at_ ? ata_.image(drive) : hdc_.image(drive); }
+    // These need the CD-ROM drive to be there; cd() is null without it, too.
+    bool insertCd(const std::filesystem::path &image, std::string &error);
+    void ejectCd() { cdrom_->eject(); }
+    const CdImage *cd() const { return cdrom_ ? cdrom_->disc() : nullptr; }
     // Disk images and serial output files that could not be opened, and other parts of
     // the configuration the host does not allow.
     const std::vector<std::string> &diskErrors() const { return diskErrors_; }
@@ -68,6 +73,7 @@ public:
     std::vector<int16_t> takeAudio();
     bool takeFloppyActivity(int drive) { return fdc_.takeActivity(drive); }
     bool takeHardDiskActivity() { return at_ ? ata_.takeActivity() : hdc_.takeActivity(); }
+    bool takeCdActivity() { return cdrom_ && cdrom_->takeActivity(); }
 
     uint8_t peek(uint32_t address) const;  // side-effect free
     uint16_t codeSegment() const;
@@ -139,6 +145,7 @@ private:
     bool ownsNetwork(uint16_t port) const { return network_ && (port & 0x3E0) == config_.network.port; }
     // The ports that move a whole word at once.
     bool isDiskData(uint16_t port) const { return at_ && (port & 0x3FF) == 0x1F0; }
+    bool isCdData(uint16_t port) const { return cdrom_ && (port & 0x3FF) == 0x170; }
     bool isNetworkData(uint16_t port) const
     {
         return at_ && ownsNetwork(port) && network_->takesWords(port % Ne2000::kPorts);
@@ -168,11 +175,12 @@ private:
     CmosRtc cmos_;
     Speaker speaker_;
     std::unique_ptr<SoundBlaster> sound_;       // null if there is none
-    std::vector<int16_t> beeps_, music_;        // not mixed yet
+    std::vector<int16_t> beeps_, music_, cdMusic_;  // not mixed yet
     std::unique_ptr<Ne2000> network_;           // null if there is none
     Fdc765 fdc_;
     HdcXebec hdc_;
     HdcAta ata_;
+    std::unique_ptr<CdromAtapi> cdrom_;         // null if there is none
     std::array<Uart8250, 2> uart_;
     SerialMouse *mouse_ = nullptr;  // owned by its serial port
     std::unique_ptr<VideoCard> video_;

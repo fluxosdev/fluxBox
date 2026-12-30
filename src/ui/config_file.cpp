@@ -74,6 +74,9 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
                                      {"cylinders", d.cylinders},
                                      {"heads", d.heads},
                                      {"sectors", d.sectors}});
+    QJsonObject cdrom;  // empty without a drive
+    if (m.cdrom.fitted)
+        cdrom = {{"image", storedPath(m.cdrom.image, base)}};
     QJsonArray serial;
     for (const fb::SerialConfig &s : m.serial)
         serial.append(QJsonObject{{"device", kSerial[int(s.type)]}, {"file", storedPath(s.file, base)}});
@@ -98,6 +101,7 @@ bool saveConfig(const QString &file, const EmulatorConfig &config, QString &erro
         {"floppyDrives", m.floppyDrives},
         {"floppies", floppies},
         {"hardDisks", hardDisks},
+        {"cdrom", cdrom},
         {"serial", serial},
         {"ps2Mouse", m.ps2Mouse},
         {"soundBlaster", sound},
@@ -196,6 +200,8 @@ bool loadConfig(const QString &file, EmulatorConfig &out, QString &error)
         m.hardDisks[size_t(i)] = {resolvedPath(d["image"], base), d["cylinders"].toInt(), d["heads"].toInt(),
                                  d["sectors"].toInt()};
     }
+    if (const QJsonObject cdrom = root["cdrom"].toObject(); !cdrom.isEmpty())
+        m.cdrom = {true, resolvedPath(cdrom["image"], base)};
     const QJsonArray serial = root["serial"].toArray();
     for (qsizetype i = 0; i < qsizetype(m.serial.size()) && i < serial.size(); ++i) {
         const QJsonObject s = serial[i].toObject();

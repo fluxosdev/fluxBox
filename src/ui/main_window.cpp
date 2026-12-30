@@ -30,11 +30,18 @@ constexpr int kMaxRecent = 8;
 
 QString configFilter() { return MainWindow::tr("fluxBox configurations (*.fluxbox);;All files (*)"); }
 QString diskFilter() { return MainWindow::tr("Disk images (*.img *.ima *.dsk);;All files (*)"); }
+QString cdFilter() { return MainWindow::tr("CD-ROM images (*.iso *.cue *.bin);;All files (*)"); }
 
 // Whether `next` has another drive in this place, or none.
 bool driveChanges(const fb::MachineConfig &now, const fb::MachineConfig &next, int drive)
 {
     return drive >= next.floppyDrives || now.floppyType(drive) != next.floppyType(drive);
+}
+
+// Of the files dropped on the picture. The others, .bin too, are taken for diskettes.
+bool isCdImage(const QString &file)
+{
+    return QStringList{"iso", "cue"}.contains(QFileInfo(file).suffix(), Qt::CaseInsensitive);
 }
 
 } // namespace
@@ -65,6 +72,8 @@ MainWindow::MainWindow() : audio_(std::make_unique<AudioOutput>())
         if (file.endsWith(".fluxbox", Qt::CaseInsensitive)) {
             if (confirmDiscard() && openConfig(file))
                 powerOn();
+        } else if (isCdImage(file)) {
+            insertCdImage(file);
         } else {
             insertFloppyImage(0, file, shownMachine().floppies[0].writeProtect);
         }
@@ -148,6 +157,9 @@ void MainWindow::createActions()
         protect_[i]->setCheckable(true);
         connect(protect_[i], &QAction::triggered, this, [this, i](bool on) { setWriteProtect(i, on); });
     }
+    cdMenu_ = disks->addMenu(QString());
+    cdMenu_->addAction(tr("&Insert..."), this, &MainWindow::insertCd);
+    ejectCd_ = cdMenu_->addAction(tr("&Eject"), this, &MainWindow::ejectCd);
     disks->addSeparator();
     disks->addAction(tr("New &Floppy Image..."), this, [this] { createFloppyImage(this); });
     disks->addAction(tr("New &Hard Disk Image..."), this, [this] {
@@ -196,8 +208,8 @@ void MainWindow::createStatusBar()
 {
     machineLabel_ = new QLabel;
     statusBar()->addWidget(machineLabel_, 1);
-    const QString names[] = {tr("A:"), tr("B:"), tr("HD")};
-    for (int i = 0; i < 3; ++i) {
+    const QString names[] = {tr("A:"), tr("B:"), tr("HD"), tr("CD")};
+    for (int i = 0; i < 4; ++i) {
         lights_[i] = new QLabel(names[i]);
         lights_[i]->setContentsMargins(6, 0, 6, 0);
         statusBar()->addPermanentWidget(lights_[i]);
@@ -215,7 +227,7 @@ void MainWindow::createStatusBar()
 
 void MainWindow::showDiskActivity(int drives)
 {
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
         lights_[i]->setStyleSheet(drives & (1 << i) ? "background: #d03030; color: white;" : QString());
     if (drives)
         lightTimer_->start();
@@ -242,7 +254,12 @@ void MainWindow::updateUi()
         protect_[i]->setChecked(m.floppies[size_t(i)].writeProtect);
         lights_[i]->setVisible(i < m.floppyDrives);
     }
+    const QString cd = m.hasCdrom() ? fromPath(m.cdrom.image) : QString();
+    cdMenu_->setTitle(tr("&CD-ROM: %1").arg(!m.hasCdrom() ? tr("(no drive)") : cd.isEmpty() ? tr("(empty)") : QFileInfo(cd).fileName()));
+    cdMenu_->setEnabled(m.hasCdrom());
+    ejectCd_->setEnabled(!cd.isEmpty());
     lights_[2]->setVisible(m.hasHardDisk());
+    lights_[3]->setVisible(m.hasCdrom());
 
     const QString names[] = {tr("IBM PC"), tr("IBM PC/XT"), tr("XT clone"), tr("IBM PC/AT"), tr("Generic 286"),
                              tr("Generic 386"), tr("Generic 486")};
@@ -434,6 +451,13 @@ void MainWindow::editSettings()
             setFloppy(i, was.image, was.writeProtect);  // which is still in there
         }
     }
+    if (running_.hasCdrom() && config_.machine.hasCdrom() && running_.cdrom.image != config_.machine.cdrom.image) {
+        const std::filesystem::path was = running_.cdrom.image;
+        if (config_.machine.cdrom.image.empty())
+            ejectCd();
+        else if (!insertCdImage(fromPath(config_.machine.cdrom.image)))
+            setCd(was);
+    }
     updateUi();
 }
 
@@ -472,6 +496,8 @@ bool MainWindow::powerOn()
     for (int i = 0; i < running_.floppyDrives; ++i)
         if (!machine->floppy(i))  // it was one of the problems
             running_.floppies[size_t(i)].image.clear();
+    if (!machine->cd())
+        running_.cdrom.image.clear();
     screen_->setMonitor(running_.video, config_.phosphor);
     screen_->setMouseAttached(machine->hasMouse());
     screen_->showFrame(machine->video().frame());
@@ -648,6 +674,63 @@ void MainWindow::setWriteProtect(int drive, bool on)
         setFloppy(drive, {}, on);
     else if (!insertFloppyImage(drive, fromPath(image), on))
         updateUi();  // takes back the check mark
+}
+
+// ---------------------------------------------------------------------------
+// CDs
+// ---------------------------------------------------------------------------
+
+void MainWindow::insertCd()
+{
+    const QString file = QFileDialog::getOpenFileName(this, tr("Insert CD"), fromPath(shownMachine().cdrom.image), cdFilter());
+    if (!file.isEmpty())
+        insertCdImage(file);
+}
+
+// False, after telling the user why, if the image does not go into the drive.
+bool MainWindow::insertCdImage(const QString &file)
+{
+    if (!shownMachine().hasCdrom()) {
+        QMessageBox::warning(this, tr("Insert CD"),
+                             shownMachine().isAt()
+                                 ? tr("This machine has no CD-ROM drive. Configuration > Settings > Disks can add one.")
+                                 : tr("This machine cannot have a CD-ROM drive. It takes a 286 or a later processor."));
+        return false;
+    }
+    std::string error;
+    if (!fb::CdImage::open(toPath(file), error)) {
+        QMessageBox::warning(this, tr("Insert CD"),
+                             tr("%1 cannot be used.\n\n%2")
+                                 .arg(QFileInfo(file).fileName(), QString::fromStdString(error)));
+        return false;
+    }
+    if (thread_)
+        thread_->post([image = toPath(file)](fb::Machine &m) {
+            std::string ignored;
+            m.insertCd(image, ignored);
+        });
+    setCd(toPath(file));
+    updateUi();
+    return true;
+}
+
+void MainWindow::ejectCd()
+{
+    if (thread_)
+        thread_->post([](fb::Machine &m) { m.ejectCd(); });
+    setCd({});
+    updateUi();
+}
+
+// Notes what is in the drive. Settings that take the drive out keep the disc chosen for it.
+void MainWindow::setCd(const std::filesystem::path &image)
+{
+    if (thread_)
+        running_.cdrom.image = image;
+    if ((!thread_ || config_.machine.hasCdrom()) && config_.machine.cdrom.image != image) {
+        config_.machine.cdrom.image = image;
+        setModified(true);
+    }
 }
 
 // ---------------------------------------------------------------------------

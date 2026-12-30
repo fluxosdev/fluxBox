@@ -5,6 +5,7 @@
 // Options: --pc | --xt | --clone | --at | --286 | --386 | --486, --bios KEY | --bios-file FILE, --mhz N, --ram KB,
 //          --mda | --cga | --ega | --vga, --video-bios FILE, --drives N, --fda FILE, --fdb FILE, --protect,
 //          --drive-type 360|720|1200|1440 (both drives), --hd0 FILE, --hd1 FILE,
+//          --cd FILE|none (a CD-ROM drive, and what is in it),
 //          --fpu (8087, 80287, 80387 or an 80486DX), --recompiler (for the 80386 and 80486), --mouse 1|2, --ps2-mouse,
 //          --serial 1|2 (nothing attached), --record 1|2=FILE, --sb PORT,IRQ (a Sound Blaster, such as 220,7),
 //          --net PORT,IRQ (a network card, such as 300,10, with access to the host's network), --cmos FILE
@@ -23,6 +24,8 @@
 //   ppm=FILE              save the display as a PPM image
 //   fda=FILE              swap the disk in drive A
 //   eject                 empty drive A
+//   cd=FILE               put another disc into the CD-ROM drive
+//   eject-cd              empty it
 //   ctrl-alt-del          warm reboot
 //   reset                 power cycle
 #include "core/ascii_keys.h"
@@ -178,6 +181,10 @@ int main(int argc, char **argv)
         else if (a == "--fdb") config.floppies[1].image = value();
         else if (a == "--hd0") config.hardDisks[0].image = value();
         else if (a == "--hd1") config.hardDisks[1].image = value();
+        else if (a == "--cd") {
+            config.cdrom.fitted = true;
+            if (const std::string v = value(); v != "none") config.cdrom.image = v;
+        }
         else if (a == "--bios") {
             const std::string key = value();
             for (const fb::BiosInfo &b : fb::biosList())
@@ -266,6 +273,11 @@ int main(int argc, char **argv)
             if (!m.insertFloppy(0, arg, protect, error)) fail(error);
         } else if (verb == "eject") {
             m.ejectFloppy(0);
+        } else if (verb == "cd" || verb == "eject-cd") {
+            std::string error;
+            if (!config.hasCdrom()) fail(a + " needs --cd");
+            if (verb == "eject-cd") m.ejectCd();
+            else if (!m.insertCd(arg, error)) fail(error);
         } else if (verb == "ctrl-alt-del") {
             for (uint8_t code : {0x1D, 0x38, 0x53}) m.key(code, true);
             runSeconds(m, 0.1);

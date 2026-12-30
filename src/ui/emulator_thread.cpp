@@ -101,6 +101,7 @@ void EmulatorThread::run()
             for (int i = 0; i < 2; ++i)
                 drives |= machine_->takeFloppyActivity(i) ? 1 << i : 0;
             drives |= machine_->takeHardDiskActivity() ? 4 : 0;
+            drives |= machine_->takeCdActivity() ? 8 : 0;
             if (drives)
                 emit diskActivity(drives);
         }

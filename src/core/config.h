@@ -48,6 +48,12 @@ struct HardDiskConfig {
     int sectors = 0;    // 0 = 17, the only choice outside AT-class machines
 };
 
+// An IDE CD-ROM drive on the secondary channel: ports 170h-177h and 376h, IRQ 15.
+struct CdromConfig {
+    bool fitted = false;
+    std::filesystem::path image;  // the disc in it; may be empty
+};
+
 enum class SerialType { None, Open, Mouse, File };  // Open: a port with nothing plugged in
 
 struct SerialConfig {
@@ -83,6 +89,7 @@ struct MachineConfig {
     int floppyDrives = 1;
     std::array<FloppyConfig, 2> floppies;
     std::array<HardDiskConfig, 2> hardDisks;
+    CdromConfig cdrom;                      // ignored by machines without 16-bit slots
     std::array<SerialConfig, 2> serial;     // COM1, COM2
     bool ps2Mouse = false;                  // ignored by boards without hasMousePort()
     SoundBlasterConfig soundBlaster;
@@ -100,6 +107,7 @@ struct MachineConfig {
     // Has a connector for a PS/2 mouse next to the keyboard's.
     bool hasMousePort() const { return is32Bit() && !hasCompaqBoard(); }
     bool hasPs2Mouse() const { return ps2Mouse && hasMousePort(); }
+    bool hasCdrom() const { return cdrom.fitted && isAt(); }
     const char *fpuName() const { return is486() ? "80486DX" : is32Bit() ? "80387" : isAt() ? "80287" : "8087"; }
     // The clock of an 80286 or later in MHz, with the default filled in.
     int clockMhz() const;
@@ -147,7 +155,7 @@ struct ConfigIssue {
 std::vector<ConfigIssue> validate(const MachineConfig &config);
 
 // False if a running machine has to be restarted to turn `a` into `b`. Other
-// diskettes do not take that.
+// diskettes and CDs do not take that.
 bool sameHardware(const MachineConfig &a, const MachineConfig &b);
 
 } // namespace fb

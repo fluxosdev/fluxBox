@@ -14,7 +14,7 @@ add_test(NAME unit COMMAND unit_tests)
 add_executable(window_tests window_tests.cpp)
 target_link_libraries(window_tests PRIVATE fluxbox-ui)
 target_compile_definitions(window_tests PRIVATE FLUXBOX_THIRD_PARTY_DIR="${CMAKE_SOURCE_DIR}/third_party")
-foreach(name typing declined-restart rejected-floppy saved-floppy dropped-floppy cmos-file)
+foreach(name typing declined-restart rejected-floppy saved-floppy dropped-floppy cmos-file cd)
     add_test(NAME window-${name} COMMAND window_tests ${name})
     set_tests_properties(window-${name} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -24,6 +24,13 @@ target_link_libraries(network_test PRIVATE fluxbox-core)
 foreach(name card link packets tcp closing)
     add_test(NAME network-${name} COMMAND network_test ${name})
     set_tests_properties(network-${name} PROPERTIES TIMEOUT 120)
+endforeach()
+
+add_executable(cdrom_test cdrom_test.cpp)
+target_link_libraries(cdrom_test PRIVATE fluxbox-core)
+foreach(name images interface commands sound)
+    add_test(NAME cdrom-${name} COMMAND cdrom_test ${name})
+    set_tests_properties(cdrom-${name} PROPERTIES TIMEOUT 60)
 endforeach()
 
 add_executable(cpu_vectors cpu_vectors.cpp)
@@ -121,6 +128,30 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_OBJCOPY AND CMAKE_SYSTEM_PROCE
     endfunction()
     add_devices_test(486 --486)
     add_devices_test(486-recompiler --486 --recompiler --mhz 100 --fpu)
+endif()
+
+# A CD that boots, reads itself, plays its sound track and watches what happens to the disc. It needs the
+# same tools.
+if(TARGET devices_test_image)
+    set(cd ${CMAKE_CURRENT_BINARY_DIR}/cdrom_test)
+    add_custom_command(OUTPUT ${cd}.iso ${cd}.snd
+        COMMAND ${CMAKE_CXX_COMPILER} -c -x assembler -o ${cd}.o ${CMAKE_CURRENT_SOURCE_DIR}/cdrom_test.s
+        COMMAND ${CMAKE_OBJCOPY} -O binary -j .text ${cd}.o ${cd}.iso
+        COMMAND ${CMAKE_OBJCOPY} -O binary -j .data ${cd}.o ${cd}.snd
+        DEPENDS cdrom_test.s VERBATIM)
+    file(WRITE ${cd}.cue "FILE cdrom_test.iso BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n"
+        "FILE cdrom_test.snd BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n")
+    add_custom_target(cdrom_test_image ALL DEPENDS ${cd}.iso ${cd}.snd)
+    function(add_cdrom_test name)
+        add_test(NAME cdrom-${name} COMMAND fluxbox-headless --roms ${CMAKE_SOURCE_DIR}/third_party/seabios
+            --vga --cd ${cd}.cue ${ARGN} "until=READ BY BIOS@30" "until=READ BY PACKET, NEXT 50 03@5"
+            "until=PLAY 00 1B 50@5" until=DISC@5 expect-sound eject-cd "until=DISC 02 3A@5" cd=${cd}.iso
+            "until=DISC 02 3A 06 28 00 00@5")
+        set_tests_properties(cdrom-${name} PROPERTIES TIMEOUT 120)
+    endfunction()
+    add_cdrom_test(386 --386 --ram 1024 --drives 0)
+    add_cdrom_test(486 --486)
+    add_cdrom_test(486-recompiler --486 --recompiler --mhz 100 --fpu --sb 220,7)
 endif()
 
 # test386.asm (github.com/barotto/test386.asm) takes the place of the BIOS.

@@ -16,6 +16,7 @@ call is intercepted or replaced.
 | Keyboard | 83 keys | 84 keys; 101 keys on the 386 and 486, which can also have a PS/2 mouse |
 | Floppy | NEC 765 adapter, up to two drives, 160K to 720K `.img` files | The same with 360K, 1.2M, 720K and 1.44M drives |
 | Hard disk | IBM (Xebec) Fixed Disk Adapter, up to two `.img` disks of up to 136 MB | AT fixed disk controller with IDE commands, up to two `.img` disks of up to 528 MB |
+| CD-ROM | None | ATAPI drive on the secondary IDE channel, with `.iso` and `.cue`/`.bin` images and CD audio |
 | Memory | 16 to 640 KB on the PC, 64 to 640 KB on the PC/XT | 256 KB to 8 MB, up to 64 MB on the 386 and 486 |
 
 Every machine can have:
@@ -30,6 +31,7 @@ Every machine can have:
 Not emulated: joysticks, MIDI and sound input, cassette storage, CGA snow, CGA composite colour, Super VGA modes and the
 breakpoint registers of the 386 and 486. Serial ports cannot be connected to the host's ports or to a network.
 The network card has no collisions, and no overflows: frames wait until there is room for them.
+The CD-ROM drive has no DMA, and reads neither discs with several sessions nor the subchannels of CD+G.
 
 ## ROM images
 
@@ -161,6 +163,19 @@ Create an image with **Disks > New Hard Disk Image**, attach it under **Settings
 - IBM's AT BIOSes work the same way: if their table of drive types has no match, fluxBox changes the entry of an
   unused type in memory. They can use up to 1024 cylinders. Atlas 286 asks the drive itself.
 
+### CD-ROM
+
+Tick the drive under **Settings > Disks**. The PC/AT and the 286, 386 and 486 can have one; the PC, the PC/XT and
+the XT clone cannot. Change discs under **Disks > CD-ROM**, or drop an `.iso` or `.cue` file on the machine's picture.
+
+- The drive takes `.iso` files, `.cue` sheets with their `.bin` files, and single `.bin` files. Sheets that name WAVE or
+  MP3 files do not work.
+- DOS needs a driver for ATAPI drives and `MSCDEX` or `SHSUCDX`. `XCDROM.SYS` with `SHSUCDX`, both part of FreeDOS 1.0,
+  is known to work on the 386 and 486. The drive uses the ports 170h to 177h and 376h, and IRQ 15.
+- With SeaBIOS, the 386 and 486 also start from CDs. The order is diskette, CD, hard disk; Esc opens the boot menu.
+- CD audio is mixed down to mono, like all sound here.
+- A network card at 360h would use the same port 376h, so choose other ports for it.
+
 ### Configuration files
 
 `.fluxbox` files are JSON. Paths inside the same folder are stored relative to the file, so a folder containing a
@@ -203,7 +218,8 @@ ctest --test-dir build -j 8
 The unit tests and the boot tests of Atlas 286 and SeaBIOS always run, as do the GLaBIOS floppy tests if NASM is
 installed. The `recompiler` tests run random programs on the 80386 and 80486 interpreter and the recompiler and compare the
 results. The `network` tests use connections within your computer. With the GNU tools, the `devices` tests start a disk
-that tries the PS/2 mouse, the keyboard, the network card and the Sound Blaster.
+that tries the PS/2 mouse, the keyboard, the network card and the Sound Blaster. The `cdrom` tests check the CD-ROM
+drive, and with the same tools start a CD that reads itself and plays a sound track.
 CMake options enable the rest:
 
 - `-DFLUXBOX_ROM_DIR=<folder>` boots every BIOS revision through its self test into BASIC and exercises the floppy

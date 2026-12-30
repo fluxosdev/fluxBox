@@ -125,6 +125,12 @@ Machine::Machine(const MachineConfig &config, SystemRoms roms)
         }
         network_ = std::make_unique<Ne2000>(at_, std::move(link));
     }
+    if (config_.hasCdrom()) {
+        cdrom_ = std::make_unique<CdromAtapi>();
+        std::string error;
+        if (!config_.cdrom.image.empty() && !insertCd(config_.cdrom.image, error))
+            diskErrors_.push_back("CD-ROM: " + error);
+    }
     if (at_)
         attachAtHardDisks();
     else if (config_.hasHardDisk())
@@ -216,11 +222,13 @@ void Machine::loadCmos()
     cmos_.updateChecksum();
 
     // SeaBIOS as built for emulators: no memory above 16 MB listed apart, translation
-    // of large disks by their size, start from the diskette and then the hard disk.
+    // of large disks by their size, start from the diskette, then the CD and then the hard disk.
     if (roms_.shadow) {
         for (int at : {0x34, 0x35, 0x38, 0x39})
             cmos_.setByte(at, 0);
-        cmos_.setByte(0x3D, 0x21);
+        cmos_.setByte(0x3D, config_.hasCdrom() ? 0x31 : 0x21);
+        if (config_.hasCdrom())
+            cmos_.setByte(0x38, 0x20);
         return;
     }
 
@@ -444,6 +452,8 @@ void Machine::reset()
     fdc_.reset();
     hdc_.reset();
     ata_.reset();
+    if (cdrom_)
+        cdrom_->reset();
     for (Uart8250 &u : uart_)
         u.reset();
     if (sound_)
@@ -472,6 +482,15 @@ bool Machine::insertFloppy(int drive, const std::filesystem::path &path, bool wr
     return true;
 }
 
+bool Machine::insertCd(const std::filesystem::path &path, std::string &error)
+{
+    auto disc = CdImage::open(path, error);
+    if (!disc)
+        return false;
+    cdrom_->insert(std::move(disc));
+    return true;
+}
+
 void Machine::key(uint16_t scancode, bool pressed)
 {
     if (at_)
@@ -488,22 +507,34 @@ void Machine::moveMouse(int dx, int dy, int buttons)
         kbc_.moveMouse(dx, dy, buttons);
 }
 
-// The speaker and the Sound Blaster make samples at the same rate, but one of them may be
-// a sample ahead.
+// The speaker, the Sound Blaster and the CD-ROM drive make samples at the same rate, but one of
+// them may be a sample ahead.
 std::vector<int16_t> Machine::takeAudio()
 {
-    if (!sound_)
+    if (!sound_ && !cdrom_)
         return speaker_.take();
-    const auto append = [](std::vector<int16_t> &to, const std::vector<int16_t> &more) {
-        to.insert(to.end(), more.begin(), more.end());
+    std::vector<std::vector<int16_t> *> parts;
+    const auto add = [&parts](std::vector<int16_t> &waiting, const std::vector<int16_t> &more) {
+        waiting.insert(waiting.end(), more.begin(), more.end());
+        parts.push_back(&waiting);
     };
-    append(beeps_, speaker_.take());
-    append(music_, sound_->take());
-    std::vector<int16_t> out(std::min(beeps_.size(), music_.size()));
-    for (size_t i = 0; i < out.size(); ++i)
-        out[i] = int16_t(std::clamp(beeps_[i] + music_[i], -32768, 32767));
-    beeps_.erase(beeps_.begin(), beeps_.begin() + std::ptrdiff_t(out.size()));
-    music_.erase(music_.begin(), music_.begin() + std::ptrdiff_t(out.size()));
+    add(beeps_, speaker_.take());
+    if (sound_)
+        add(music_, sound_->take());
+    if (cdrom_)
+        add(cdMusic_, cdrom_->take());
+    size_t size = SIZE_MAX;
+    for (const auto *part : parts)
+        size = std::min(size, part->size());
+    std::vector<int16_t> out(size);
+    for (size_t i = 0; i < size; ++i) {
+        int sum = 0;
+        for (const auto *part : parts)
+            sum += (*part)[i];
+        out[i] = int16_t(std::clamp(sum, -32768, 32767));
+    }
+    for (auto *part : parts)
+        part->erase(part->begin(), part->begin() + std::ptrdiff_t(size));
     return out;
 }
 
@@ -632,6 +663,8 @@ int Machine::quietClocks() const
         quiet = std::min(quiet, sound_->quietClocks());
     if (network_)
         quiet = std::min(quiet, network_->quietClocks());
+    if (cdrom_)
+        quiet = std::min(quiet, cdrom_->quietClocks());
     // Of the timer's outputs, the board watches the first for interrupts and the second
     // for memory refresh. The speaker can wait.
     if (timer0Out_ != pit_.out(0) || timer1Out_ != pit_.out(1))
@@ -714,6 +747,8 @@ void Machine::tickDevices(int clocks, int videoClocks)
         sound_->tick(clocks);
     if (network_)
         network_->tick(clocks);
+    if (cdrom_)
+        cdrom_->tick(clocks);
     if (videoClocks)
         video_->tick(videoClocks);
     updateIrqs();
@@ -761,7 +796,7 @@ void Machine::updateIrqs()
     pic2_.setLine(4, kbc_.mouseIrq() || card(12));
     pic2_.setLine(5, fpuLatch_);
     pic2_.setLine(6, ata_.irq());
-    pic2_.setLine(7, card(15));
+    pic2_.setLine(7, (cdrom_ && cdrom_->irq()) || card(15));
     pic_.setLine(2, pic2_.pending());
 }
 
@@ -1096,6 +1131,10 @@ uint8_t Machine::readCard(uint16_t port)
             return uint8_t(ata_.readData());
         if (port == 0x3F6)
             return ata_.alternateStatus();
+        if (cdrom_ && (port & 0x3F8) == 0x170)
+            return port & 7 ? cdrom_->read(port & 7) : uint8_t(cdrom_->readData());
+        if (cdrom_ && port == 0x376)
+            return cdrom_->alternateStatus();
         if (port == 0x3F7)
             return fdc_.read(7) | 0x7F;
         if (port >= 0x3F0 && port <= 0x3F5)
@@ -1139,6 +1178,12 @@ void Machine::writeCard(uint16_t port, uint8_t v)
             ata_.writeData(v);
         else if (port == 0x3F6)
             ata_.writeControl(v);
+        else if (cdrom_ && port == 0x170)
+            cdrom_->writeData(v);
+        else if (cdrom_ && (port & 0x3F8) == 0x170)
+            cdrom_->write(port & 7, v);
+        else if (cdrom_ && port == 0x376)
+            cdrom_->writeControl(v);
         else if (port >= 0x3F0 && port <= 0x3F7)
             fdc_.write(port & 7, v);
         return;
@@ -1177,23 +1222,23 @@ void Machine::ioWrite(uint16_t port, uint8_t v)
     updateIrqs();
 }
 
-// The data ports of the fixed disk and of the NE2000 are the only 16-bit ones.
+// The data ports of the drives and of the NE2000 are the only 16-bit ones.
 uint16_t Machine::ioRead16(uint16_t port)
 {
-    const bool disk = isDiskData(port);
-    if (!disk && !isNetworkData(port))
+    const bool disk = isDiskData(port), cd = isCdData(port);
+    if (!disk && !cd && !isNetworkData(port))
         return CpuBus::ioRead16(port);
     beforePortAccess();
     waitStates_ += ioWait_ / 4;
-    const uint16_t v = disk ? ata_.readData() : network_->readWord();
+    const uint16_t v = disk ? ata_.readData() : cd ? cdrom_->readData() : network_->readWord();
     updateIrqs();
     return v;
 }
 
 void Machine::ioWrite16(uint16_t port, uint16_t value)
 {
-    const bool disk = isDiskData(port);
-    if (!disk && !isNetworkData(port)) {
+    const bool disk = isDiskData(port), cd = isCdData(port);
+    if (!disk && !cd && !isNetworkData(port)) {
         CpuBus::ioWrite16(port, value);
         return;
     }
@@ -1201,6 +1246,8 @@ void Machine::ioWrite16(uint16_t port, uint16_t value)
     waitStates_ += ioWait_ / 4;
     if (disk)
         ata_.writeData(value);
+    else if (cd)
+        cdrom_->writeData(value);
     else
         network_->writeWord(value);
     updateIrqs();

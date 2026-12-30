@@ -341,7 +341,7 @@ void testScheduling(bool is486)
     c.video = fb::VideoType::Vga;
     if (is486) {
         c.machine = fb::MachineType::Generic486;
-        c.ps2Mouse = c.soundBlaster.fitted = c.network.fitted = true;
+        c.ps2Mouse = c.soundBlaster.fitted = c.network.fitted = c.cdrom.fitted = true;
     } else {
         c.serial[0].type = fb::SerialType::Mouse;
     }
@@ -1868,6 +1868,14 @@ void testValidation()
     CHECK(hasFatal(c));
     c.network = {true, 0x310, 10};
     CHECK(hasFatal(c));
+    c.network = {true, 0x360, 15};
+    CHECK(fb::validate(c).empty());
+    c.cdrom.fitted = true;
+    CHECK(hasFatal(c));  // both have port 376h
+    c.network.port = 0x300;
+    CHECK(!hasFatal(c) && fb::validate(c).size() == 1);  // and the interrupt
+    c.network.irq = 10;
+    CHECK(fb::validate(c).empty() && c.hasCdrom());
     c = {};
     c.network = {true, 0x320, 4};
     CHECK(fb::validate(c).empty());
@@ -1881,7 +1889,8 @@ void testValidation()
     c = {};
     c.ps2Mouse = true;  // an XT has nowhere to connect it
     c.soundBlaster.fitted = true;
-    CHECK(!hasFatal(c) && !c.hasPs2Mouse());
+    c.cdrom.fitted = true;  // nor this
+    CHECK(!hasFatal(c) && !c.hasPs2Mouse() && !c.hasCdrom());
 
     c = {};
     c.machine = fb::MachineType::Generic386;
@@ -2036,9 +2045,12 @@ void testSameHardware()
     CHECK(!same([](Config &c) { c.soundBlaster.fitted = true; }));
     CHECK(same([](Config &c) { c.soundBlaster.irq = 5; }));  // of a card that is not there
     CHECK(!same([](Config &c) { c.network.fitted = true; }));
+    CHECK(!same([](Config &c) { c.cdrom.fitted = true; }));
+    CHECK(same([](Config &c) { c.cdrom.image = "a.iso"; }));
     CHECK(same([](Config &c) { c.network.port = 0x340; }));
     a.machine = fb::MachineType::Xt5160;  // has nothing to recompile
     CHECK(same([](Config &c) { c.recompiler = true; }));
+    CHECK(same([](Config &c) { c.cdrom.fitted = true; }));
     CHECK(same([](Config &c) { c.ps2Mouse = true; }));
 }
 
@@ -2123,17 +2135,22 @@ void testConfigFiles(const QDir &dir)
     CHECK(b.machine.machine == fb::MachineType::Generic386 && b.machine.bios == fb::BiosVersion::SeaBios);
     CHECK(b.machine.recompiler);
     CHECK(b.machine.cpuMhz == 40 && b.machine.ramKb == 16384 && b.machine.video == fb::VideoType::Vga);
-    CHECK(!b.machine.ps2Mouse && !b.machine.soundBlaster.fitted && !b.machine.network.fitted);
+    CHECK(!b.machine.ps2Mouse && !b.machine.soundBlaster.fitted && !b.machine.network.fitted && !b.machine.cdrom.fitted);
     clone.machine.machine = fb::MachineType::Generic486;
     clone.machine.cpuMhz = 100;
     clone.machine.ps2Mouse = true;
     clone.machine.soundBlaster = {true, 0x240, 5};
     clone.machine.network = {true, 0x340, 11, false};
+    clone.machine.cdrom.fitted = true;
     CHECK(saveConfig(cloneFile, clone, error) && loadConfig(cloneFile, b, error));
     CHECK(b.machine.machine == fb::MachineType::Generic486 && b.machine.cpuMhz == 100 && b.machine.ps2Mouse);
     CHECK(b.machine.soundBlaster.fitted && b.machine.soundBlaster.port == 0x240 && b.machine.soundBlaster.irq == 5);
     CHECK(b.machine.network.fitted && b.machine.network.port == 0x340 && b.machine.network.irq == 11
           && !b.machine.network.connected);
+    CHECK(b.machine.cdrom.fitted && b.machine.cdrom.image.empty());
+    clone.machine.cdrom.image = toPath(dir.filePath("discs/a.iso"));
+    CHECK(saveConfig(cloneFile, clone, error) && loadConfig(cloneFile, b, error));
+    CHECK(b.machine.cdrom.fitted && fromPath(b.machine.cdrom.image) == dir.filePath("discs/a.iso"));
     CHECK(loadConfig(file, b, error));
 
     // Images next to the config move with it.
@@ -2244,9 +2261,11 @@ void testSettingsDialog(const QDir &dir)
     c.machine.machine = fb::MachineType::Generic486;
     c.machine.bios = fb::BiosVersion::SeaBios;
     c.machine.network = {true, 0x340, 11, false};
+    c.machine.cdrom = {true, "a.cue"};
     const SettingsDialog networked(c);
     const auto card = [&networked] { return networked.config().machine.network; };
     CHECK(card().fitted && card().port == 0x340 && card().irq == 11 && !card().connected);
+    CHECK(networked.config().machine.hasCdrom() && networked.config().machine.cdrom.image == "a.cue");
     for (QComboBox *box : networked.findChildren<QComboBox *>())
         if (const int i = box->findText("5160", Qt::MatchContains); i >= 0)
             box->setCurrentIndex(i);

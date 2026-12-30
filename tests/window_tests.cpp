@@ -382,6 +382,79 @@ void testDroppedFloppy(const QDir &dir)
     }
 }
 
+QMenu *cdDrive(MainWindow &window)
+{
+    static QMenu none;
+    for (QMenu *menu : window.findChildren<QMenu *>())
+        if (menu->title().startsWith("&CD-ROM"))
+            return menu;
+    return &none;
+}
+
+// The disc in the CD-ROM drive is treated like the ones in the floppy drives.
+void testCd(const QDir &dir)
+{
+    const QString file = dir.filePath("cd.fluxbox"), good = disk(dir, "good.iso", {4, 16, 63}), bad = dir.filePath("bad.iso");
+    QFile rubbish(bad);
+    CHECK(rubbish.open(QIODevice::WriteOnly) && rubbish.write(QByteArray(1000, 'x')) == 1000);
+    rubbish.close();
+    auto shown = [](MainWindow &window) { return cdDrive(window)->title().mid(9); };
+    auto drive = [](QDialog *settings) {
+        return find<QCheckBox>(settings, [](QCheckBox *b) { return b->text().startsWith("IDE drive"); });
+    };
+    EmulatorConfig c = machine(fb::MachineType::Generic286, "atlas286");
+    c.machine.cdrom.fitted = true;
+    for (bool on : {true, false}) {
+        MainWindow window;
+        if (!start(window, file, c))
+            return;
+        if (!on)
+            window.powerOff();
+        QAction *const insert = cdDrive(window)->actions().value(0), *const eject = cdDrive(window)->actions().value(1);
+        CHECK(shown(window) == "(empty)" && cdDrive(window)->isEnabled() && !eject->isEnabled());
+        {
+            const Answers answers{choose(good), choose(bad), press(QMessageBox::Ok)};
+            insert->trigger();
+            CHECK(shown(window) == "good.iso" && window.isWindowModified());
+            insert->trigger();
+        }
+        CHECK(shown(window) == "good.iso");
+        trigger(window, "&Save");
+        EmulatorConfig saved;
+        QString error;
+        CHECK(loadConfig(file, saved, error) && fromPath(saved.machine.cdrom.image) == good);
+        eject->trigger();
+        CHECK(shown(window) == "(empty)" && window.isWindowModified());
+        emit window.screen()->fileDropped(good);
+        CHECK(shown(window) == "good.iso" && shows(window, "(empty)"));
+        if (on) {
+            // The drive is still there until the machine is powered on again.
+            const Answers answers{change([&](QDialog *d) { drive(d)->setChecked(false); }), press(QMessageBox::No)};
+            trigger(window, "S&ettings...");
+            CHECK(shown(window) == "good.iso");
+            eject->trigger();
+            CHECK(shown(window) == "(empty)");
+        }
+        trigger(window, "&Save");
+    }
+
+    // A machine without a drive says so, and one with a bad image starts with the drive empty.
+    c.machine.cdrom = {false, {}};
+    {
+        MainWindow window;
+        if (!start(window, file, c))
+            return;
+        CHECK(shown(window) == "(no drive)" && !cdDrive(window)->isEnabled());
+        const Answers answers{press(QMessageBox::Ok)};
+        emit window.screen()->fileDropped(good);
+    }
+    c.machine.cdrom = {true, toPath(bad)};
+    MainWindow window;
+    const Answers answers{press(QMessageBox::Ok)};
+    if (start(window, file, c))
+        CHECK(shown(window) == "(empty)");
+}
+
 // The CMOS memory goes with the name the configuration has in the end.
 void testCmosFile(const QDir &dir)
 {
@@ -432,7 +505,7 @@ int main(int argc, char **argv)
     const std::pair<const char *, void (*)(const QDir &)> tests[] = {
         {"typing", testTyping}, {"declined-restart", testDeclinedRestart},
         {"rejected-floppy", testRejectedFloppy}, {"saved-floppy", testSavedFloppy},
-        {"dropped-floppy", testDroppedFloppy}, {"cmos-file", testCmosFile},
+        {"dropped-floppy", testDroppedFloppy}, {"cmos-file", testCmosFile}, {"cd", testCd},
     };
     bool found = false;
     for (const auto &[name, test] : tests) {

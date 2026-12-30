@@ -60,6 +60,10 @@ private:
     void ejectFloppy(int drive);
     void setFloppy(int drive, const std::filesystem::path &image, bool writeProtect);
     void setWriteProtect(int drive, bool on);
+    void insertCd();
+    bool insertCdImage(const QString &file);
+    void ejectCd();
+    void setCd(const std::filesystem::path &image);
     void saveScreenshot();
     void setFullScreen(bool on);
     void updateUi();
@@ -81,8 +85,9 @@ private:
     QActionGroup *speedGroup_;
     QMenu *recentMenu_;
     QMenu *floppyMenu_[2];
-    QAction *eject_[2], *protect_[2];
-    QLabel *machineLabel_, *speedLabel_, *lights_[3];
+    QMenu *cdMenu_;
+    QAction *eject_[2], *protect_[2], *ejectCd_;
+    QLabel *machineLabel_, *speedLabel_, *lights_[4];
     QTimer *lightTimer_;
     QTimer *typingTimer_;
     QByteArray typing_;  // clipboard text still to be typed

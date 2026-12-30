@@ -24,6 +24,7 @@
 namespace {
 
 const char kDiskFilter[] = QT_TR_NOOP("Disk images (*.img *.ima *.dsk);;All files (*)");
+const char kCdFilter[] = QT_TR_NOOP("CD-ROM images (*.iso *.cue *.bin);;All files (*)");
 
 void selectData(QComboBox *box, const QVariant &value)
 {
@@ -93,6 +94,8 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
         hardDisks_[i].heads->setValue(m.hardDisks[i].heads);
         hardDisks_[i].sectors->setValue(m.hardDisks[i].sectors);
     }
+    cdrom_->setChecked(m.cdrom.fitted);
+    setPath(cdImage_, m.cdrom.image);
     for (size_t i = 0; i < serial_.size(); ++i) {
         selectData(serial_[i].device, int(m.serial[i].type));
         setPath(serial_[i].file, m.serial[i].file);
@@ -132,7 +135,7 @@ SettingsDialog::SettingsDialog(const EmulatorConfig &c, QWidget *parent) : QDial
     for (QComboBox *box : {cpu_, ram_, video_, floppyCount_, floppies_[0].type, floppies_[1].type, serial_[0].device,
                           serial_[1].device, soundPort_, soundIrq_, networkPort_, networkIrq_})
         connect(box, &QComboBox::currentIndexChanged, this, [this] { refresh(); });
-    for (QCheckBox *box : {ps2Mouse_, soundBlaster_, network_})
+    for (QCheckBox *box : {ps2Mouse_, soundBlaster_, network_, cdrom_})
         connect(box, &QCheckBox::toggled, this, [this] { refresh(); });
     for (QLineEdit *edit : {customVideoBios_, hardDisks_[0].path, hardDisks_[1].path, serial_[0].file,
                             serial_[1].file})
@@ -330,6 +333,16 @@ QWidget *SettingsDialog::createDisksPage()
         });
     }
     layout->addWidget(hardBox);
+
+    auto *cdBox = new QGroupBox(tr("CD-ROM drive"));
+    auto *cdForm = new QFormLayout(cdBox);
+    cdrom_ = new QCheckBox(tr("IDE drive on the secondary channel (170h, IRQ 15)"));
+    cdForm->addRow(tr("Drive:"), cdrom_);
+    cdImage_ = new QLineEdit;
+    cdImage_->setPlaceholderText(tr("Empty"));
+    cdImage_->setClearButtonEnabled(true);
+    cdForm->addRow(tr("Disc:"), pathRow(cdImage_, tr("Select CD-ROM Image"), tr(kCdFilter)));
+    layout->addWidget(cdBox);
     layout->addStretch();
     return page;
 }
@@ -521,6 +534,7 @@ EmulatorConfig SettingsDialog::config() const
             m.hardDisks[i].sectors = hardDisks_[i].sectors->value();
         }
     }
+    m.cdrom = {cdrom_->isChecked(), pathOf(cdImage_)};
     for (size_t i = 0; i < serial_.size(); ++i) {
         m.serial[i].type = fb::SerialType(serial_[i].device->currentData().toInt());
         if (m.serial[i].type == fb::SerialType::File)
@@ -545,6 +559,8 @@ void SettingsDialog::refresh(bool rescanRoms)
                             : tr("Intel %1 math coprocessor").arg(m.fpuName()));
     recompiler_->setEnabled(m.is32Bit() && fb::Cpu386::canRecompile());
     ps2Mouse_->setEnabled(m.hasMousePort());
+    cdrom_->setEnabled(m.isAt());
+    cdImage_->parentWidget()->setEnabled(m.hasCdrom());
     soundPort_->setEnabled(m.soundBlaster.fitted);
     soundIrq_->setEnabled(m.soundBlaster.fitted);
     network_->setText(m.isAt() ? tr("NE2000") : tr("NE1000, the NE2000 for 8-bit slots"));
